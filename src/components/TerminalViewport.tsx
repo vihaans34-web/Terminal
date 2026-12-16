@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { HostMachine, SegmentTone, TerminalTab } from '../types/terminal';
 import { autocompleteInput, buildPromptSegments, getActiveFrame } from '../engine/shell';
+import { BlenderViewport } from './BlenderViewport';
 
 interface TerminalViewportProps {
   tabs: TerminalTab[];
@@ -16,6 +17,8 @@ interface TerminalViewportProps {
   onCloseEditor: (tabId: string, message?: string) => void;
   onEditorOpenFile: (tabId: string, filePath: string) => void;
   onEditorShellEscape: (tabId: string, shellCmd?: string) => void;
+  onCloseBlender: (tabId: string) => void;
+  onBlenderRender: (tabId: string) => void;
 }
 
 const TONE_CLASS: Record<SegmentTone, string> = {
@@ -48,6 +51,8 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   onCloseEditor,
   onEditorOpenFile,
   onEditorShellEscape,
+  onCloseBlender,
+  onBlenderRender,
 }) => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [inputValue, setInputValue] = useState('');
@@ -90,10 +95,10 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     setSuggestions([]);
     setHistoryIndex(-1);
     setInputValue('');
-    if (!activeTab?.editor) {
+    if (!activeTab?.editor && !activeTab?.blenderOpen) {
       inputRef.current?.focus();
     }
-  }, [activeTabId, activeTab?.editor]);
+  }, [activeTabId, activeTab?.editor, activeTab?.blenderOpen]);
 
   useEffect(() => {
     if (viSubMode === 'command') {
@@ -118,19 +123,143 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     onExecuteCommand(activeTab.id, val);
   };
 
+  const insertIntoCommandInput = (rawText: string) => {
+    const cleaned = rawText
+      .replace(/\r\n/g, '\n')
+      .replace(/\n+$/, '')
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter((l, idx, arr) => l.length > 0 || arr.length === 1)
+      .join('; ');
+
+    const el = inputRef.current;
+    if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      setInputValue((prev) => prev.slice(0, start) + cleaned + prev.slice(end));
+      requestAnimationFrame(() => {
+        el.focus();
+        const caret = start + cleaned.length;
+        el.setSelectionRange(caret, caret);
+      });
+    } else {
+      setInputValue((prev) => prev + cleaned);
+      inputRef.current?.focus();
+    }
+  };
+
+  const handleTerminalPaste = (e: React.ClipboardEvent) => {
+    if (activeTab.editor || activeTab.blenderOpen) return;
+    const text = e.clipboardData?.getData('text');
+    if (typeof text !== 'string' || text.length === 0) return;
+    e.preventDefault();
+    insertIntoCommandInput(text);
+  };
+
+  const handleContainerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (activeTab.editor || activeTab.blenderOpen) return;
+
+    const key = e.key.toLowerCase();
+    const selText = window.getSelection()?.toString() || '';
+
+    // Ctrl+Shift+C copies current selection (Linux terminal style)
+    if (e.ctrlKey && e.shiftKey && key === 'c') {
+      if (selText) {
+        e.preventDefault();
+        navigator.clipboard?.writeText(selText).catch(() => {});
+      }
+      return;
+    }
+
+    // Ctrl+Shift+V pastes from clipboard (Linux terminal style)
+    if (e.ctrlKey && e.shiftKey && key === 'v') {
+      e.preventDefault();
+      navigator.clipboard
+        ?.readText()
+        .then((clip) => {
+          if (clip) insertIntoCommandInput(clip);
+        })
+        .catch(() => {});
+      return;
+    }
+
+    // If user selected output text and presses Ctrl+C / Cmd+C while focus is on scrollback, let copy happen
+    if ((e.ctrlKey || e.metaKey) && key === 'c' && selText && document.activeElement !== inputRef.current) {
+      navigator.clipboard?.writeText(selText).catch(() => {});
+      return;
+    }
+
+    // If user presses Ctrl+V / Cmd+V while scrollback is focused, focus input so native paste lands in it
+    if ((e.ctrlKey || e.metaKey) && key === 'v' && document.activeElement !== inputRef.current) {
+      inputRef.current?.focus();
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+    const key = e.key.toLowerCase();
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'l') {
       e.preventDefault();
       onClearTab(activeTab.id);
       return;
     }
 
-    if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+    if (e.ctrlKey && e.shiftKey && key === 'c') {
+      const selText = window.getSelection()?.toString() || '';
+      const hasInputSelection =
+        typeof e.currentTarget.selectionStart === 'number' &&
+        typeof e.currentTarget.selectionEnd === 'number' &&
+        e.currentTarget.selectionStart !== e.currentTarget.selectionEnd;
+      const toCopy =
+        selText ||
+        (hasInputSelection
+          ? e.currentTarget.value.slice(
+              e.currentTarget.selectionStart!,
+              e.currentTarget.selectionEnd!
+            )
+          : '');
+      if (toCopy) {
+        e.preventDefault();
+        navigator.clipboard?.writeText(toCopy).catch(() => {});
+      }
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'c') {
+      const winSel = window.getSelection()?.toString() || '';
+      const hasInputSelection =
+        typeof e.currentTarget.selectionStart === 'number' &&
+        typeof e.currentTarget.selectionEnd === 'number' &&
+        e.currentTarget.selectionStart !== e.currentTarget.selectionEnd;
+
+      if (winSel || hasInputSelection) {
+        if (winSel && !hasInputSelection) {
+          navigator.clipboard?.writeText(winSel).catch(() => {});
+        }
+        return;
+      }
+
       e.preventDefault();
       setInputValue('');
       setSuggestions([]);
       setHistoryIndex(-1);
       onAbortInteraction(activeTab.id);
+      return;
+    }
+
+    if (e.metaKey && key === 'c') {
+      const winSel = window.getSelection()?.toString() || '';
+      const hasInputSelection =
+        typeof e.currentTarget.selectionStart === 'number' &&
+        typeof e.currentTarget.selectionEnd === 'number' &&
+        e.currentTarget.selectionStart !== e.currentTarget.selectionEnd;
+      if (winSel && !hasInputSelection) {
+        navigator.clipboard?.writeText(winSel).catch(() => {});
+      }
+      return;
+    }
+
+    if (e.metaKey && (key === 'v' || key === 'a' || key === 'x')) {
       return;
     }
 
@@ -212,6 +341,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     }
 
     if (activeTab.editor.mode === 'more') {
+      if (e.ctrlKey || e.metaKey) return;
       if (e.key === 'q') {
         e.preventDefault();
         onCloseEditor(activeTab.id);
@@ -238,6 +368,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     }
 
     if (viSubMode === 'normal') {
+      if (e.ctrlKey || e.metaKey) return;
       if (e.key === 'i' || e.key === 'a') {
         e.preventDefault();
         setViSubMode('insert');
@@ -252,7 +383,12 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   };
 
   return (
-    <div className="flex flex-1 flex-col min-h-0 bg-[#0A0D12] text-slate-200">
+    <div
+      tabIndex={-1}
+      onPaste={handleTerminalPaste}
+      onKeyDown={handleContainerKeyDown}
+      className="flex flex-1 flex-col min-h-0 bg-[#0A0D12] text-slate-200 focus:outline-none"
+    >
       {/* Subtle minimal tab strip only if multiple tabs or quick tab creation */}
       <div className="flex items-center justify-between px-3 py-1.5 bg-[#0F131A] border-b border-slate-800/80 text-xs font-mono shrink-0">
         <div className="flex items-center gap-1 overflow-x-auto min-w-0">
@@ -308,8 +444,13 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
         </button>
       </div>
 
-      {/* Inline Pager / Vi / Nano or Plain Terminal Scrollback */}
-      {activeTab.editor ? (
+      {/* Blender 3D Viewport, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}
+      {activeTab.blenderOpen ? (
+        <BlenderViewport
+          onQuit={() => onCloseBlender(activeTab.id)}
+          onRenderFrame={() => onBlenderRender(activeTab.id)}
+        />
+      ) : activeTab.editor ? (
         <div className="flex flex-1 flex-col min-h-0 font-mono text-[13px]">
           <textarea
             ref={textareaRef}
@@ -369,10 +510,15 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
       ) : (
         <div
           ref={scrollRef}
-          onClick={() => inputRef.current?.focus()}
-          className="flex-1 overflow-y-auto p-4 font-mono text-[13.5px] leading-[1.6] cursor-text"
+          onClick={() => {
+            const sel = window.getSelection();
+            if (!sel || sel.isCollapsed || sel.toString().length === 0) {
+              inputRef.current?.focus();
+            }
+          }}
+          className="flex-1 overflow-y-auto p-4 font-mono text-[13.5px] leading-[1.6] cursor-text select-text"
         >
-          <div className="space-y-0.5">
+          <div className="space-y-0.5 select-text">
             {activeTab.lines.map((line) => (
               <div key={line.id} className="whitespace-pre-wrap break-all min-h-[1.3em]">
                 {line.segments.map((seg, idx) => (

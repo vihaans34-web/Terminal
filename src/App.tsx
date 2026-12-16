@@ -9,7 +9,7 @@ import { normalizePath, resolveNode, writeFileAtPath } from './engine/vfs';
 import { HostMachine, TerminalTab } from './types/terminal';
 import { TerminalViewport } from './components/TerminalViewport';
 
-const STORAGE_KEY_MACHINES = 'relayterm_virtual_machines_v2';
+const STORAGE_KEY_MACHINES = 'relayterm_virtual_machines_v3';
 
 function createInitialTab(id = 'tab-1'): TerminalTab {
   return {
@@ -205,6 +205,41 @@ export default function App() {
     }
   };
 
+  const handleCloseBlender = (tabId: string) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              blenderOpen: false,
+              lines: [...t.lines, textLine('Blender session closed.', 'muted')],
+            }
+          : t
+      )
+    );
+  };
+
+  const handleBlenderRender = (tabId: string) => {
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (!targetTab) return;
+    const frame = getActiveFrame(targetTab);
+    const cloned = JSON.parse(JSON.stringify(machines)) as Record<string, HostMachine>;
+    const machine = cloned[frame.machineId];
+    const userObj = machine.users[frame.user];
+    const home = userObj?.home || `/home/${frame.user}`;
+    const outPath = `${home}/render_0001.png`;
+    writeFileAtPath(
+      machine,
+      outPath,
+      '\x89PNG\r\n\x1a\n[Blender 4.3.2 Cycles Render 1920x1080]',
+      frame.user,
+      userObj?.group || 'staff',
+      false,
+      '0644'
+    );
+    setMachines(cloned);
+  };
+
   return (
     <main className="h-screen w-screen flex flex-col bg-[#0A0D12] overflow-hidden">
       <TerminalViewport
@@ -221,6 +256,8 @@ export default function App() {
         onCloseEditor={handleCloseEditor}
         onEditorOpenFile={handleEditorOpenFile}
         onEditorShellEscape={handleEditorShellEscape}
+        onCloseBlender={handleCloseBlender}
+        onBlenderRender={handleBlenderRender}
       />
     </main>
   );

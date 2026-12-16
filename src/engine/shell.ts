@@ -9,7 +9,13 @@ import {
   VfsDirectory,
   VfsNode,
 } from '../types/terminal';
+import { BANDIT17_PRIVATE_KEY, formatXxdDump } from '../data/virtualSystems';
 import { runGitCommand } from './git';
+import {
+  isBlenderInstalled,
+  runBlenderCli,
+  runPackageManagerCommand,
+} from './packages';
 import {
   buildLsListing,
   buildTreeLines,
@@ -279,6 +285,11 @@ function getLocalPublicKey(
           pubKey: 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDNfBandit14Key9x2k9pQ bandit13@bandit',
         };
       }
+      if (privNode.content.includes('Bandit17PrivateKeyFromPort31790')) {
+        return {
+          pubKey: 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDNfBandit17Key31790 bandit16@bandit',
+        };
+      }
     }
     return { pubKey: null };
   }
@@ -294,7 +305,8 @@ function completeSshConnection(
   machines: Record<string, HostMachine>,
   tab: TerminalTab,
   targetMachineId: string,
-  targetUser: string
+  targetUser: string,
+  remoteCommand?: string
 ): { tab: TerminalTab; lines: TerminalLine[] } {
   const targetMachine = machines[targetMachineId];
   const userObj = targetMachine.users[targetUser];
@@ -311,7 +323,53 @@ function completeSshConnection(
       TERM: 'xterm-256color',
       PWD: userObj.home,
     },
+    inUpperShell: userObj.shellBehavior === 'uppershell',
   };
+
+  if (remoteCommand) {
+    const tempTab: TerminalTab = {
+      ...tab,
+      stack: [...tab.stack, nextFrame],
+      lines: [],
+      pendingInteraction: null,
+    };
+    const remoteRes = executePipeline(remoteCommand, machines, tempTab, true);
+    return {
+      tab: { ...tab, pendingInteraction: null },
+      lines: remoteRes.collected,
+    };
+  }
+
+  if (userObj.shellBehavior === 'byebye') {
+    return {
+      tab: { ...tab, pendingInteraction: null },
+      lines: [
+        textLine('Byebye !', 'warning'),
+        textLine(`Connection to ${targetMachine.hostname} closed.`, 'muted'),
+      ],
+    };
+  }
+
+  if (userObj.shellBehavior === 'showtext') {
+    const textNode = resolveNode(targetMachine.root, `${userObj.home}/text.txt`, true);
+    const editor: EditorState = {
+      mode: 'more',
+      filePath: `${userObj.home}/text.txt`,
+      content: textNode && textNode.type === 'file' ? textNode.content : '',
+      isNew: false,
+      shellPath: '/bin/sh',
+    };
+    return {
+      tab: {
+        ...tab,
+        title: `${targetUser}@${targetMachine.hostname}`,
+        stack: [...tab.stack, nextFrame],
+        pendingInteraction: null,
+        editor,
+      },
+      lines: [],
+    };
+  }
 
   const motdLines = targetMachine.motd.map((m) => textLine(m, 'muted'));
   return {
@@ -323,7 +381,9 @@ function completeSshConnection(
     },
     lines: [
       ...motdLines,
-      textLine(`Type "exit" to disconnect from ${targetMachine.hostname}.`, 'muted'),
+      ...(userObj.shellBehavior === 'uppershell'
+        ? [textLine('Welcome to uppershell! Everything you type is converted to UPPERCASE.', 'warning')]
+        : [textLine(`Type "exit" to disconnect from ${targetMachine.hostname}.`, 'muted')]),
     ],
   };
 }
@@ -367,7 +427,13 @@ export function handlePendingInteraction(
       const { pubKey } = getLocalPublicKey(currentMachine, frame.cwd, currentHome, pending.identityFile);
 
       if (pubKey && targetUser && targetUser.authorizedKeys.includes(pubKey)) {
-        const connected = completeSshConnection(machines, tab, targetMachine.id, pending.targetUser);
+        const connected = completeSshConnection(
+          machines,
+          tab,
+          targetMachine.id,
+          pending.targetUser,
+          pending.remoteCommand
+        );
         connected.tab.lines.push(...connected.lines);
         return { machines, tab: connected.tab };
       }
@@ -378,6 +444,7 @@ export function handlePendingInteraction(
         targetUser: pending.targetUser,
         hostAlias: pending.hostAlias,
         attempts: 0,
+        remoteCommand: pending.remoteCommand,
       };
       return { machines, tab };
     } else {
@@ -393,7 +460,13 @@ export function handlePendingInteraction(
     const targetUser = targetMachine.users[pending.targetUser];
 
     if (targetUser && rawInput === targetUser.password) {
-      const connected = completeSshConnection(machines, tab, targetMachine.id, pending.targetUser);
+      const connected = completeSshConnection(
+        machines,
+        tab,
+        targetMachine.id,
+        pending.targetUser,
+        pending.remoteCommand
+      );
       connected.tab.lines.push(...connected.lines);
       return { machines, tab: connected.tab };
     }
@@ -417,6 +490,49 @@ function expandEnvVars(str: string, env: Record<string, string>): string {
   return str
     .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => env[name] ?? '')
     .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, name) => env[name] ?? '');
+}
+
+function runBandit24CronSpool(machines: Record<string, HostMachine>, tab: TerminalTab) {
+  const frame = getActiveFrame(tab);
+  const machine = machines[frame.machineId];
+  if (machine.id !== 'bandit.labs.overthewire.org') return;
+  const spoolNode = resolveNode(machine.root, '/var/spool/bandit24/foo', true);
+  if (!spoolNode || spoolNode.type !== 'dir') return;
+
+  const entries = Object.values(spoolNode.children);
+  if (entries.length === 0) return;
+
+  const bandit24Account = machine.users['bandit24'];
+  if (!bandit24Account) return;
+
+  for (const item of entries) {
+    if (item.type === 'file' && isExecutable(item)) {
+      const tempTab: TerminalTab = {
+        ...tab,
+        stack: [
+          ...tab.stack,
+          {
+            machineId: machine.id,
+            user: 'bandit24',
+            cwd: '/var/spool/bandit24/foo',
+            env: {
+              USER: 'bandit24',
+              HOME: bandit24Account.home,
+              HOSTNAME: machine.hostname,
+              PATH: '/usr/local/bin:/usr/bin:/bin',
+            },
+          },
+        ],
+        lines: [],
+      };
+      for (const rawLine of item.content.split('\n')) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        runShellStatement(line, machines, tempTab);
+      }
+      delete spoolNode.children[item.name];
+    }
+  }
 }
 
 export function executeShellInput(
@@ -447,7 +563,21 @@ export function executeShellInput(
     tab.history.push(trimmed);
   }
 
+  const frame = getActiveFrame(tab);
+  if (frame.inUpperShell) {
+    if (trimmed === '$0') {
+      const nextStack = [...tab.stack];
+      nextStack[nextStack.length - 1] = { ...frame, inUpperShell: false };
+      tab.stack = nextStack;
+      tab.lines.push(textLine('Escaped uppershell to /bin/sh.', 'success'));
+      return { machines, tab };
+    }
+    const upperRes = runShellStatement(trimmed.toUpperCase(), machines, tab);
+    return { machines, tab: upperRes.tab, shouldResetWorld: upperRes.shouldResetWorld };
+  }
+
   const res = runShellStatement(trimmed, machines, tab);
+  runBandit24CronSpool(machines, res.tab);
   return {
     machines,
     tab: res.tab,
@@ -455,11 +585,28 @@ export function executeShellInput(
   };
 }
 
-function runShellStatement(
+function expandCommandSubstitutions(
   statement: string,
   machines: Record<string, HostMachine>,
   tab: TerminalTab
+): string {
+  return statement.replace(/\$\(([^()]+)\)/g, (_, innerCmd: string) => {
+    const tempTab: TerminalTab = { ...tab, lines: [] };
+    const pipeRes = executePipeline(innerCmd.trim(), machines, tempTab, true);
+    return pipeRes.collected
+      .map((l) => l.segments.map((s) => s.text).join(''))
+      .join(' ')
+      .trim();
+  });
+}
+
+function runShellStatement(
+  rawStatement: string,
+  machines: Record<string, HostMachine>,
+  tab: TerminalTab
 ): { tab: TerminalTab; shouldResetWorld?: boolean } {
+  const withoutBg = rawStatement.replace(/\s+&\s*$/, '').trim();
+  const statement = expandCommandSubstitutions(withoutBg, machines, tab);
   // Support `for VAR in ITEMS; do BODY; done` (optionally piped e.g. `| nc localhost 30002`)
   const forMatch = statement.match(
     /^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?);\s*do\s+(.+?);\s*done(?:\s*\|\s*(.+))?$/
@@ -815,6 +962,9 @@ function runSingleCommand(
       const node = resolveNode(machine.root, abs, true);
       if (!node) return fail(`cat: ${arg}: No such file or directory`);
       if (node.type === 'dir') return fail(`cat: ${arg}: Is a directory`);
+      if (abs.startsWith('/etc/bandit_pass/') && node.owner !== frame.user && frame.user !== 'root') {
+        return fail(`cat: ${arg}: Permission denied`);
+      }
       if (node.type === 'file') {
         const split = node.content.endsWith('\n')
           ? node.content.slice(0, -1).split('\n')
@@ -1195,16 +1345,293 @@ function runSingleCommand(
     return ok(out);
   }
 
-  if (cmd === 'nc' || cmd === 'ncat') {
+  if (cmd === 'xxd') {
+    const reverse = args.includes('-r');
+    const files = args.filter((a) => !a.startsWith('-'));
+    if (!reverse) {
+      const f = files[0];
+      if (!f) return fail('usage: xxd [-r] <infile> [outfile]');
+      const abs = normalizePath(f, frame.cwd, home);
+      const node = resolveNode(machine.root, abs, true);
+      if (!node || node.type !== 'file') return fail(`xxd: ${f}: No such file`);
+      return ok(formatXxdDump(node.content).trimEnd().split('\n').map((l) => textLine(l)));
+    }
+    const inFile = files[0];
+    const outFile = files[1];
+    if (!inFile) return fail('xxd: missing input file');
+    const absIn = normalizePath(inFile, frame.cwd, home);
+    const inNode = resolveNode(machine.root, absIn, true);
+    if (!inNode || inNode.type !== 'file') return fail(`xxd: ${inFile}: No such file`);
+
+    let decoded = '';
+    for (const line of inNode.content.split('\n')) {
+      const m = line.match(/^[0-9a-fA-F]+:\s+([0-9a-fA-F\s]{1,40})/);
+      if (!m) continue;
+      const hex = m[1].replace(/\s+/g, '');
+      for (let i = 0; i + 1 < hex.length; i += 2) {
+        decoded += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+      }
+    }
+    if (outFile) {
+      const absOut = normalizePath(outFile, frame.cwd, home);
+      writeFileAtPath(machine, absOut, decoded, frame.user, group, false, '0644');
+      const written = resolveNode(machine.root, absOut, true);
+      if (written && written.type === 'file') written.isBinary = true;
+      return ok([]);
+    }
+    return ok([textLine(decoded)]);
+  }
+
+  if (cmd === 'gzip' || cmd === 'zcat') {
+    const decompress = cmd === 'zcat' || args.includes('-d');
+    const targetArg = args.find((a) => !a.startsWith('-'));
+    if (!decompress || !targetArg) return fail(`usage: ${cmd} -d <file.gz>`);
+    const abs = normalizePath(targetArg, frame.cwd, home);
+    const node = resolveNode(machine.root, abs, true);
+    if (!node || node.type !== 'file') return fail(`${cmd}: ${targetArg}: No such file`);
+    if (!node.content.startsWith('\x1f\x8b')) return fail(`${cmd}: ${targetArg}: not in gzip format`);
+    const inner = node.content.slice(4);
+    if (cmd === 'zcat') return ok([textLine(inner)]);
+
+    const outPath = abs.endsWith('.gz') ? abs.slice(0, -3) : `${abs}.out`;
+    writeFileAtPath(machine, outPath, inner, frame.user, group, false, '0644');
+    const outNode = resolveNode(machine.root, outPath, true);
+    if (outNode && outNode.type === 'file') outNode.isBinary = inner.startsWith('BZh') || inner.includes('ustar');
+    const pInfo = resolveParentDir(machine.root, abs);
+    if (pInfo) delete pInfo.parent.children[pInfo.name];
+    return ok([]);
+  }
+
+  if (cmd === 'bzip2') {
+    const decompress = args.includes('-d');
+    const targetArg = args.find((a) => !a.startsWith('-'));
+    if (!decompress || !targetArg) return fail('usage: bzip2 -d <file.bz2>');
+    const abs = normalizePath(targetArg, frame.cwd, home);
+    const node = resolveNode(machine.root, abs, true);
+    if (!node || node.type !== 'file') return fail(`bzip2: Can't open input file ${targetArg}`);
+    if (!node.content.startsWith('BZh')) return fail(`bzip2: ${targetArg} is not a bzip2 file.`);
+    const inner = node.content.slice(4);
+    const outPath = abs.endsWith('.bz2') ? abs.slice(0, -4) : `${abs}.out`;
+    writeFileAtPath(machine, outPath, inner, frame.user, group, false, '0644');
+    const outNode = resolveNode(machine.root, outPath, true);
+    if (outNode && outNode.type === 'file') outNode.isBinary = inner.includes('ustar');
+    const pInfo = resolveParentDir(machine.root, abs);
+    if (pInfo) delete pInfo.parent.children[pInfo.name];
+    return ok([]);
+  }
+
+  if (cmd === 'tar') {
+    const fIdx = args.findIndex((a) => a.includes('f'));
+    const archiveArg =
+      fIdx !== -1 && args[fIdx + 1] ? args[fIdx + 1] : args.find((a) => !a.startsWith('-'));
+    if (!archiveArg) return fail('usage: tar -xf <archive>');
+    const abs = normalizePath(archiveArg, frame.cwd, home);
+    const node = resolveNode(machine.root, abs, true);
+    if (!node || node.type !== 'file') return fail(`tar: ${archiveArg}: Cannot open: No such file`);
+    if (!node.content.includes('ustar|')) return fail(`tar: This does not look like a tar archive`);
+
+    const parts = node.content.split('ustar|')[1] || '';
+    const sep = parts.indexOf('|');
+    const innerName = sep !== -1 ? parts.slice(0, sep) : 'extracted.bin';
+    const innerContent = sep !== -1 ? parts.slice(sep + 1) : parts;
+    if (args.some((a) => a.includes('t'))) {
+      return ok([textLine(innerName)]);
+    }
+    const destPath = normalizePath(innerName, frame.cwd, home);
+    writeFileAtPath(machine, destPath, innerContent, frame.user, group, false, '0644');
+    return ok(args.some((a) => a.includes('v')) ? [textLine(innerName)] : []);
+  }
+
+  if (cmd === 'diff') {
+    const files = args.filter((a) => !a.startsWith('-'));
+    if (files.length < 2) return fail('usage: diff <file1> <file2>');
+    const n1 = resolveNode(machine.root, normalizePath(files[0], frame.cwd, home), true);
+    const n2 = resolveNode(machine.root, normalizePath(files[1], frame.cwd, home), true);
+    if (!n1 || n1.type !== 'file') return fail(`diff: ${files[0]}: No such file`);
+    if (!n2 || n2.type !== 'file') return fail(`diff: ${files[1]}: No such file`);
+
+    const l1 = n1.content.split('\n');
+    const l2 = n2.content.split('\n');
+    const out: TerminalLine[] = [];
+    const max = Math.max(l1.length, l2.length);
+    for (let i = 0; i < max; i++) {
+      if (l1[i] !== l2[i]) {
+        out.push(textLine(`${i + 1}c${i + 1}`, 'muted'));
+        if (l1[i] !== undefined) out.push(textLine(`< ${l1[i]}`, 'error'));
+        out.push(textLine('---', 'muted'));
+        if (l2[i] !== undefined) out.push(textLine(`> ${l2[i]}`, 'success'));
+      }
+    }
+    return ok(out);
+  }
+
+  if (cmd === 'nmap') {
+    const pIdx = args.indexOf('-p');
+    const range = pIdx !== -1 ? args[pIdx + 1] || '1-65535' : '1-1000';
+    const isBandit16Range = range.includes('31000') || range.includes('31790');
+    return ok([
+      textLine(`Starting Nmap 7.94 at 2026-12-16 13:22 UTC`, 'muted'),
+      textLine(`Nmap scan report for localhost (127.0.0.1)`, 'default'),
+      textLine('PORT      STATE SERVICE', 'muted'),
+      ...(isBandit16Range
+        ? [
+            textLine('31046/tcp open  echo', 'default'),
+            textLine('31518/tcp open  ssl/echo', 'default'),
+            textLine('31691/tcp open  echo', 'default'),
+            textLine('31790/tcp open  ssl/unknown', 'success', true),
+            textLine('31960/tcp open  echo', 'default'),
+          ]
+        : [
+            textLine('2220/tcp  open  ssh', 'default'),
+            textLine('30000/tcp open  bandit14-daemon', 'default'),
+            textLine('30001/tcp open  ssl/bandit15-daemon', 'default'),
+            textLine('30002/tcp open  bandit24-pin', 'default'),
+          ]),
+      textLine('Nmap done: 1 IP address (1 host up) scanned in 0.42 seconds', 'muted'),
+    ]);
+  }
+
+  if (cmd === 'openssl') {
+    if (args[0] === 's_client') {
+      const cIdx = args.indexOf('-connect');
+      const target = cIdx !== -1 ? args[cIdx + 1] || '' : '';
+      const port = target.split(':')[1] || '';
+      const inputTrim = (stdin || '').trim();
+
+      if (port === '30001') {
+        if (inputTrim === machine.users['bandit15']?.password) {
+          return ok([
+            textLine('CONNECTED(00000003)', 'muted'),
+            textLine('Correct!', 'success', true),
+            textLine(machine.users['bandit16']?.password || '', 'success'),
+          ]);
+        }
+        return ok([
+          textLine('CONNECTED(00000003)', 'muted'),
+          textLine('Wrong! Send the bandit15 password via stdin (e.g. echo "<pass>" | openssl s_client -connect localhost:30001).', 'warning'),
+        ]);
+      }
+
+      if (port === '31790') {
+        if (inputTrim === machine.users['bandit16']?.password) {
+          return ok([
+            textLine('CONNECTED(00000003)', 'muted'),
+            textLine('Correct!', 'success', true),
+            ...BANDIT17_PRIVATE_KEY.split('\n').map((l) => textLine(l)),
+          ]);
+        }
+        return ok([
+          textLine('CONNECTED(00000003)', 'muted'),
+          textLine('Wrong! Send the bandit16 password over SSL to port 31790.', 'warning'),
+        ]);
+      }
+
+      if (port === '31518') {
+        return ok([textLine('CONNECTED(00000003)', 'muted'), textLine(inputTrim || '(echo)', 'default')]);
+      }
+      return fail(`s_client: connect to ${target}: Connection refused`);
+    }
+    return fail('usage: openssl s_client -connect <host>:<port>');
+  }
+
+  if (cmd === 'md5sum') {
+    const text = stdin ?? '';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    const hex = (h >>> 0).toString(16).padStart(8, '0');
+    const digest = text.includes('bandit23')
+      ? '8ca319486bfbbc3663ea0fbe81326349'
+      : `${hex}${hex}${hex}${hex}`;
+    return ok([textLine(`${digest}  -`)]);
+  }
+
+  if (cmd === 'cut') {
+    const dIdx = args.indexOf('-d');
+    const fIdx = args.indexOf('-f');
+    const delim = dIdx !== -1 ? args[dIdx + 1] || '\t' : '\t';
+    const field = fIdx !== -1 ? parseInt(args[fIdx + 1], 10) || 1 : 1;
+    const text = stdin ?? '';
+    return ok(
+      text
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => textLine(l.split(delim)[field - 1] ?? ''))
+    );
+  }
+
+  if (cmd === './bandit20-do' || cmd === 'bandit20-do' || cmd === './bandit27-do' || cmd === 'bandit27-do') {
+    const is27 = cmd.includes('27');
+    const targetUser = is27 ? 'bandit27' : 'bandit20';
+    const requiredUser = is27 ? 'bandit26' : 'bandit19';
+    if (frame.user !== requiredUser && frame.user !== targetUser) {
+      return fail(`${cmd}: Permission denied`);
+    }
+    if (args.length === 0) {
+      return ok([textLine(`Run a command as another user.\n  Example: ${cmd} id`, 'muted')]);
+    }
+    const setuidFrame: SshFrame = { ...frame, user: targetUser };
+    const tempTab: TerminalTab = { ...tab, stack: [...tab.stack.slice(0, -1), setuidFrame] };
+    const subRes = runSingleCommand(args[0], args.slice(1), stdin, machines, tempTab);
+    return { tab, output: subRes.output, success: subRes.success };
+  }
+
+  if (cmd === './suconnect' || cmd === 'suconnect') {
+    const port = parseInt(args[0], 10);
+    if (!port) return fail('usage: ./suconnect <port>');
+    const listener = machine.ncListeners?.[port];
+    if (!listener) return fail(`suconnect: could not connect to localhost:${port}`);
+    if (listener.payload.trim() === machine.users['bandit20']?.password) {
+      return ok([
+        textLine('Read: ' + listener.payload.trim(), 'muted'),
+        textLine('Password matches, sending next password', 'success'),
+        textLine(machine.users['bandit21']?.password || '', 'success', true),
+      ]);
+    }
+    return ok([textLine('Password does not match!', 'error')]);
+  }
+
+  if (cmd === 'nc' || cmd === 'ncat' || cmd === 'telnet') {
+    if (args.includes('-l')) {
+      const pIdx = args.indexOf('-p');
+      const listenPort = parseInt(pIdx !== -1 ? args[pIdx + 1] : args.find((a) => /^\d+$/.test(a)) || '0', 10);
+      if (!listenPort) return fail('usage: nc -l -p <port>');
+      machine.ncListeners = machine.ncListeners || {};
+      machine.ncListeners[listenPort] = {
+        user: frame.user,
+        payload: stdin || machine.users['bandit20']?.password || '',
+      };
+      return ok([textLine(`Listening on 0.0.0.0:${listenPort} (ready for suconnect ${listenPort})`, 'muted')]);
+    }
+
     const host = args[0];
     const port = args[1];
-    if (!host || !port) return fail('usage: nc <host> <port>');
+    if (!host || !port) return fail(`usage: ${cmd} <host> <port>`);
+
+    if (port === '30000') {
+      if ((stdin || '').trim() === machine.users['bandit14']?.password) {
+        return ok([
+          textLine('Correct!', 'success', true),
+          textLine(machine.users['bandit15']?.password || '', 'success'),
+        ]);
+      }
+      return ok([textLine('Wrong! Please enter the correct current password.', 'warning')]);
+    }
+
     if (port === '30002') {
-      if (stdin && stdin.includes('gb8KRRCsshuZXI0tUuR6ypOFjiZbf3G8 1234')) {
+      const b24 = machine.users['bandit24']?.password || 'gb8KRRCsshuZXI0tUuR6ypOFjiZbf3G8';
+      const hasValidGuess =
+        stdin &&
+        (stdin.includes(`${b24} 1234`) ||
+          stdin.includes(`${b24} 0042`) ||
+          (stdin.includes(b24) && stdin.split('\n').length > 100));
+      if (hasValidGuess) {
         return ok([
           textLine('I am the pincode checker for user bandit25. Please enter the password for user bandit24 and the secret pincode on a single line, separated by a space.', 'muted'),
           textLine('Correct!', 'success', true),
-          textLine('The password of user bandit25 is uNG9O58gUE7snukf3bvZ0rxhtnjzSGzG', 'success'),
+          textLine(`The password of user bandit25 is ${machine.users['bandit25']?.password}`, 'success'),
         ]);
       }
       return ok([
@@ -1264,7 +1691,61 @@ function runSingleCommand(
     return { tab, output: gitRes.lines, success: gitRes.success };
   }
 
+  if (cmd === 'sudo') {
+    const clean = args.filter((a) => a !== '-S' && a !== '-k' && a !== '-E');
+    if (clean.length === 0) return fail('usage: sudo <command>');
+    return runSingleCommand(clean[0], clean.slice(1), stdin, machines, tab);
+  }
+
+  if (
+    cmd === 'apt' ||
+    cmd === 'apt-get' ||
+    cmd === 'brew' ||
+    cmd === 'snap' ||
+    cmd === 'flatpak' ||
+    cmd === 'dnf' ||
+    cmd === 'pacman' ||
+    cmd === 'pkg'
+  ) {
+    const pkgRes = runPackageManagerCommand(cmd, args, machine);
+    return { tab, output: pkgRes.lines, success: pkgRes.success };
+  }
+
+  if (cmd === 'which' || cmd === 'whereis') {
+    const target = args[0];
+    if (!target) return fail(`${cmd}: missing argument`);
+    if (target === 'blender') {
+      if (isBlenderInstalled(machine)) {
+        const path = resolveNode(machine.root, '/usr/bin/blender', true)
+          ? '/usr/bin/blender'
+          : '/usr/local/bin/blender';
+        return ok([textLine(cmd === 'whereis' ? `blender: ${path} /usr/share/blender` : path)]);
+      }
+      return fail(cmd === 'whereis' ? 'blender:' : `which: no ${target} in (/usr/local/bin:/usr/bin:/bin)`);
+    }
+    if (ALL_COMMANDS.includes(target)) {
+      return ok([textLine(`/usr/bin/${target}`)]);
+    }
+    return fail(`which: no ${target} in (/usr/local/bin:/usr/bin:/bin)`);
+  }
+
+  if (cmd === 'blender') {
+    const blenderRes = runBlenderCli(args, machine, frame.cwd, home, frame.user, group);
+    if (blenderRes.openGui) {
+      return {
+        tab: { ...tab, blenderOpen: true },
+        output: blenderRes.lines,
+        success: true,
+      };
+    }
+    return { tab, output: blenderRes.lines, success: blenderRes.success };
+  }
+
   if (cmd === 'whoami') return ok([textLine(frame.user, 'default')]);
+  if (cmd === 'id') {
+    const uid = frame.user === 'root' ? 0 : 1000;
+    return ok([textLine(`uid=${uid}(${frame.user}) gid=${uid}(${group}) groups=${uid}(${group})`, 'default')]);
+  }
   if (cmd === 'hostname') return ok([textLine(machine.hostname, 'default')]);
 
   if (cmd === 'uname') {
@@ -1648,26 +2129,7 @@ function runSingleCommand(
 
     const identityFile = explicitIdentity || matchedConfig?.identityFile;
 
-    if (remoteCmdParts.length > 0 && isKnownHost(machine, home, targetMachine.hostname, targetMachine.ip)) {
-      const { pubKey } = getLocalPublicKey(machine, frame.cwd, home, identityFile);
-      if (pubKey && targetAccount.authorizedKeys.includes(pubKey)) {
-        const tempTab: TerminalTab = {
-          ...tab,
-          stack: [
-            ...tab.stack,
-            {
-              machineId: targetMachine.id,
-              user: targetUser,
-              cwd: targetAccount.home,
-              env: { USER: targetUser, HOME: targetAccount.home, HOSTNAME: targetMachine.hostname, PATH: '/usr/local/bin:/usr/bin:/bin' },
-            },
-          ],
-          lines: [],
-        };
-        const remoteOutcome = executePipeline(remoteCmdParts.join(' '), machines, tempTab, true);
-        return ok(remoteOutcome.collected);
-      }
-    }
+    const remoteCmd = remoteCmdParts.length > 0 ? remoteCmdParts.join(' ') : undefined;
 
     // Skip known_hosts confirmation when connecting via localhost to same virtual node
     const isLocalSwitch = targetMachine.id === machine.id;
@@ -1680,6 +2142,7 @@ function runSingleCommand(
         ip: targetMachine.ip,
         fingerprint: targetMachine.fingerprint,
         identityFile,
+        remoteCommand: remoteCmd,
       };
       return {
         tab: { ...tab, pendingInteraction: pending },
@@ -1694,7 +2157,7 @@ function runSingleCommand(
 
     const { pubKey } = getLocalPublicKey(machine, frame.cwd, home, identityFile);
     if (pubKey && targetAccount.authorizedKeys.includes(pubKey)) {
-      const connected = completeSshConnection(machines, tab, targetMachine.id, targetUser);
+      const connected = completeSshConnection(machines, tab, targetMachine.id, targetUser, remoteCmd);
       return { tab: connected.tab, output: connected.lines, success: true };
     }
 
@@ -1707,6 +2170,7 @@ function runSingleCommand(
           targetUser,
           hostAlias: targetMachine.hostname,
           attempts: 0,
+          remoteCommand: remoteCmd,
         },
       },
       output: [],
@@ -1771,6 +2235,10 @@ function runSingleCommand(
       textLine(''),
       textLine('  Git Version Control:', 'default', true),
       textLine('    git clone, status, log, show, diff, branch, checkout, tag, add -f, commit, push'),
+      textLine(''),
+      textLine('  Packages & Apps:', 'default', true),
+      textLine('    sudo apt install blender | brew install blender   Install Blender 4.3.2'),
+      textLine('    blender, blender --version, blender -b -f 1       Launch or render via CLI'),
     ]);
   }
 
@@ -1822,6 +2290,7 @@ export const ALL_COMMANDS = [
   'ln',
   'ping',
   'whoami',
+  'id',
   'hostname',
   'uname',
   'env',
@@ -1831,6 +2300,28 @@ export const ALL_COMMANDS = [
   'exit',
   'help',
   'resetfs',
+  'sudo',
+  'apt',
+  'apt-get',
+  'brew',
+  'snap',
+  'flatpak',
+  'dnf',
+  'pacman',
+  'which',
+  'whereis',
+  'blender',
+  'xxd',
+  'gzip',
+  'zcat',
+  'bzip2',
+  'tar',
+  'diff',
+  'nmap',
+  'openssl',
+  'telnet',
+  'md5sum',
+  'cut',
 ];
 
 export function autocompleteInput(

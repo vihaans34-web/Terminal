@@ -136,10 +136,12 @@ export function detectFileType(node: VfsNode): string {
   if (node.type === 'dir') return 'directory';
   if (node.type === 'symlink') return `symbolic link to ${node.target}`;
   if (node.content.length === 0) return 'empty';
+  if (node.content.startsWith('\x1f\x8b')) return 'gzip compressed data';
+  if (node.content.startsWith('BZh')) return 'bzip2 compressed data';
+  if (node.content.includes('ustar')) return 'POSIX tar archive (GNU)';
+  if (node.content.startsWith('\x7fELF')) return 'ELF 64-bit LSB executable';
+  if (node.content.startsWith('\xff\xd8\xff')) return 'JPEG image data';
   if (node.isBinary) {
-    if (node.content.startsWith('\x1f\x8b')) return 'gzip compressed data';
-    if (node.content.startsWith('\x7fELF')) return 'ELF 64-bit LSB executable';
-    if (node.content.startsWith('\xff\xd8\xff')) return 'JPEG image data';
     return 'data';
   }
   // Check for non-printable control characters besides \n, \r, \t

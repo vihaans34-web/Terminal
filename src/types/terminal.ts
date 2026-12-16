@@ -33,6 +33,7 @@ export interface HostUserAccount {
   home: string;
   group: string;
   authorizedKeys: string[];
+  shellBehavior?: 'normal' | 'byebye' | 'showtext' | 'uppershell';
 }
 
 export interface GitCommitRecord {
@@ -52,6 +53,7 @@ export interface VirtualGitRepo {
   staged: Record<string, string>; // filePath -> content
   gitignore?: string[];
   pushHookMessage?: string[];
+  requireKeyFileContent?: string;
 }
 
 export interface HostMachine {
@@ -68,6 +70,7 @@ export interface HostMachine {
   users: Record<string, HostUserAccount>;
   root: VfsDirectory;
   isCustom?: boolean;
+  ncListeners?: Record<number, { user: string; payload: string }>;
 }
 
 export type SegmentTone =
@@ -101,6 +104,7 @@ export interface SshFrame {
   user: string;
   cwd: string;
   env: Record<string, string>;
+  inUpperShell?: boolean;
 }
 
 export type PendingInteraction =
@@ -112,6 +116,7 @@ export type PendingInteraction =
       ip: string;
       fingerprint: string;
       identityFile?: string;
+      remoteCommand?: string;
     }
   | {
       kind: 'ssh-password';
@@ -119,6 +124,7 @@ export type PendingInteraction =
       targetUser: string;
       hostAlias: string;
       attempts: number;
+      remoteCommand?: string;
     };
 
 export interface EditorState {
@@ -137,6 +143,7 @@ export interface TerminalTab {
   history: string[];
   pendingInteraction: PendingInteraction | null;
   editor: EditorState | null;
+  blenderOpen?: boolean;
 }
 
 export interface VirtualWorldState {

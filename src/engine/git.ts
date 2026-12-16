@@ -3,7 +3,11 @@ import { getCurrentTimestamp, normalizePath, resolveNode, resolveParentDir, writ
 
 const GIT_META_FILE = '.git/repo.json';
 
-function makeLine(text: string, tone: 'default' | 'muted' | 'accent' | 'success' | 'warning' | 'error' = 'default', bold = false): TerminalLine {
+function makeLine(
+  text: string,
+  tone: 'default' | 'muted' | 'accent' | 'success' | 'warning' | 'error' = 'default',
+  bold = false
+): TerminalLine {
   return {
     id: `git-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     segments: [{ text, tone, bold }],
@@ -60,7 +64,6 @@ function syncWorkingTreeFromCommit(
   const rootNode = resolveNode(machine.root, repoRootPath, true);
   if (!rootNode || rootNode.type !== 'dir') return;
 
-  // Remove non-.git files in working tree
   for (const key of Object.keys(rootNode.children)) {
     if (key !== '.git') {
       delete rootNode.children[key];
@@ -112,73 +115,166 @@ function collectWorkingFiles(machine: HostMachine, repoRootPath: string): Record
   return result;
 }
 
-export function createSeededGitRepos(): Record<string, VirtualGitRepo> {
-  const banditRepo: VirtualGitRepo = {
+export function createSeededGitRepos(passwords?: Record<string, string>): Record<string, VirtualGitRepo> {
+  const p28 = passwords?.bandit28 || 'Yz9X4mK2pQ8rT5vN1wB6yC3aD7eF0gH';
+  const p29 = passwords?.bandit29 || 'bR4nCh_T4g_V3r1f13d_9921';
+  const p30 = passwords?.bandit30 || 'push_hook_token_88421';
+  const p31 = passwords?.bandit31 || 'fb5S2xb7bRyFmAv0Q9N0rL7V4v7Q2x9Z';
+  const p32 = passwords?.bandit32 || '3O9RfhbhHZHM22b98f70022988d010a2';
+
+  const bandit27Repo: VirtualGitRepo = {
     remoteUrl: 'ssh://bandit27-git@localhost:2220/home/bandit27-git/repo',
     currentBranch: 'master',
-    branches: {
-      master: ['c1a01b2', 'd4e92f8', 'f7b14a3'],
-      'dev/secret-fix': ['c1a01b2', 'e8a33c1'],
-    },
-    tags: {
-      'v1.0': 'c1a01b2',
-      'secret-tag': 'e8a33c1',
-    },
+    branches: { master: ['a100b27'] },
+    tags: {},
     commits: {
-      c1a01b2: {
-        hash: 'c1a01b2',
+      a100b27: {
+        hash: 'a100b27',
         author: 'Bandit Maintainer <maintainer@overthewire.org>',
-        date: 'Mon Dec 14 09:12:00 2026 +0000',
-        message: 'Initial repository setup',
+        date: 'Mon Dec 14 09:00:00 2026 +0000',
+        message: 'Initial commit',
         files: {
-          'README': 'Welcome to the Bandit Git repository.\nCheck commit history, branches, and tags carefully!\n',
-          '.gitignore': '*.secret\nkey.txt\n',
-        },
-      },
-      d4e92f8: {
-        hash: 'd4e92f8',
-        author: 'Bandit Maintainer <maintainer@overthewire.org>',
-        date: 'Mon Dec 14 09:18:22 2026 +0000',
-        message: 'Add data.password temporarily',
-        files: {
-          'README': 'Welcome to the Bandit Git repository.\nCheck commit history, branches, and tags carefully!\n',
-          '.gitignore': '*.secret\nkey.txt\n',
-          'data.password': 'The password for the next level is: Yz9X4mK2pQ8rT5vN1wB6yC3aD7eF0gH\n',
-        },
-      },
-      f7b14a3: {
-        hash: 'f7b14a3',
-        author: 'Bandit Maintainer <maintainer@overthewire.org>',
-        date: 'Mon Dec 14 09:20:05 2026 +0000',
-        message: 'Oops, remove accidentally committed password',
-        files: {
-          'README': 'Welcome to the Bandit Git repository.\nCheck commit history, branches, and tags carefully!\n',
-          '.gitignore': '*.secret\nkey.txt\n',
-        },
-      },
-      e8a33c1: {
-        hash: 'e8a33c1',
-        author: 'Bandit Maintainer <maintainer@overthewire.org>',
-        date: 'Tue Dec 15 14:05:11 2026 +0000',
-        message: 'Store tagged release note on dev/secret-fix branch',
-        files: {
-          'README': 'Branch dev/secret-fix notes.\n',
-          '.gitignore': '*.secret\nkey.txt\n',
-          'branch_secret.txt': 'Branch secret key: bR4nCh_T4g_V3r1f13d_9921\n',
+          README: `The password to the next level is: ${p28}\n`,
         },
       },
     },
     staged: {},
-    gitignore: ['*.secret', 'key.txt'],
+  };
+
+  const bandit28Repo: VirtualGitRepo = {
+    remoteUrl: 'ssh://bandit28-git@localhost:2220/home/bandit28-git/repo',
+    currentBranch: 'master',
+    branches: { master: ['b101c28', 'b202d28', 'b303e28'] },
+    tags: {},
+    commits: {
+      b101c28: {
+        hash: 'b101c28',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Mon Dec 14 09:10:00 2026 +0000',
+        message: 'initial commit',
+        files: {
+          'README.md': '# bandit28\nNothing here yet.\n',
+        },
+      },
+      b202d28: {
+        hash: 'b202d28',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Mon Dec 14 09:15:00 2026 +0000',
+        message: 'add missing data',
+        files: {
+          'README.md': `# bandit28\nusername: bandit29\npassword: ${p29}\n`,
+        },
+      },
+      b303e28: {
+        hash: 'b303e28',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Mon Dec 14 09:17:00 2026 +0000',
+        message: 'fix info leak',
+        files: {
+          'README.md': '# bandit28\nusername: bandit29\npassword: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n',
+        },
+      },
+    },
+    staged: {},
+  };
+
+  const bandit29Repo: VirtualGitRepo = {
+    remoteUrl: 'ssh://bandit29-git@localhost:2220/home/bandit29-git/repo',
+    currentBranch: 'master',
+    branches: {
+      master: ['c101a29'],
+      dev: ['c101a29', 'c202b29'],
+      'sploits-dev': ['c101a29'],
+    },
+    tags: {},
+    commits: {
+      c101a29: {
+        hash: 'c101a29',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Tue Dec 15 10:00:00 2026 +0000',
+        message: 'initial commit',
+        files: {
+          'README.md': '# bandit29\nNo passwords in production!\n',
+        },
+      },
+      c202b29: {
+        hash: 'c202b29',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Tue Dec 15 10:12:00 2026 +0000',
+        message: 'some work done on dev branch',
+        files: {
+          'README.md': `# bandit29 (dev)\nusername: bandit30\npassword: ${p30}\n`,
+        },
+      },
+    },
+    staged: {},
+  };
+
+  const bandit30Repo: VirtualGitRepo = {
+    remoteUrl: 'ssh://bandit30-git@localhost:2220/home/bandit30-git/repo',
+    currentBranch: 'master',
+    branches: { master: ['d101a30'] },
+    tags: {
+      secret: 'd999s30',
+    },
+    commits: {
+      d101a30: {
+        hash: 'd101a30',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Tue Dec 15 11:00:00 2026 +0000',
+        message: 'initial commit',
+        files: {
+          'README.md': 'just an epmty file... muahaha\n',
+        },
+      },
+      d999s30: {
+        hash: 'd999s30',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Tue Dec 15 11:05:00 2026 +0000',
+        message: 'tagged secret',
+        files: {
+          'secret.txt': `${p31}\n`,
+        },
+      },
+    },
+    staged: {},
+  };
+
+  const bandit31Repo: VirtualGitRepo = {
+    remoteUrl: 'ssh://bandit31-git@localhost:2220/home/bandit31-git/repo',
+    currentBranch: 'master',
+    branches: { master: ['e101a31'] },
+    tags: {},
+    commits: {
+      e101a31: {
+        hash: 'e101a31',
+        author: 'Bandit Maintainer <maintainer@overthewire.org>',
+        date: 'Tue Dec 15 12:00:00 2026 +0000',
+        message: 'initial commit',
+        files: {
+          'README.md':
+            "This time your task is to push a file to the remote repository.\nDetails:\n    File name: key.txt\n    Content: 'May I come in?'\n    Branch: master\n",
+          '.gitignore': '*.txt\n',
+        },
+      },
+    },
+    staged: {},
+    gitignore: ['*.txt'],
+    requireKeyFileContent: 'May I come in?',
     pushHookMessage: [
-      'remote: ### Server pre-receive hook ###',
-      'remote: Verifying commit pushed to master...',
-      'remote: Password verified! Next level unlocked: push_hook_token_88421',
+      'remote: ### Attempting to validate files... ####',
+      'remote: .oOo.oOo.oOo.oOo.oOo.oOo.oOo.oOo.oOo.oOo.',
+      `remote: Well done! Here is the password for the next level: ${p32}`,
+      'remote: .oOo.oOo.oOo.oOo.oOo.oOo.oOo.oOo.oOo.oOo.',
     ],
   };
 
   return {
-    'bandit-repo': banditRepo,
+    'bandit27-git': bandit27Repo,
+    'bandit28-git': bandit28Repo,
+    'bandit29-git': bandit29Repo,
+    'bandit30-git': bandit30Repo,
+    'bandit31-git': bandit31Repo,
   };
 }
 
@@ -226,25 +322,29 @@ export function runGitCommand(
     const destDirName = args[2] || repoName;
     const absDest = normalizePath(destDirName, cwd, home);
 
-    // Search for source repo in current machine or bandit host or fallback seeded repo
     let sourceRepo: VirtualGitRepo | null = null;
+    const seeded = createSeededGitRepos();
+    const banditHost = allMachines['bandit.labs.overthewire.org'];
+
     if (url.startsWith('/') || url.startsWith('./') || url.startsWith('~')) {
       const found = findGitRepoRoot(machine.root, normalizePath(url, cwd, home));
       if (found) sourceRepo = JSON.parse(JSON.stringify(found.repo)) as VirtualGitRepo;
-    } else if (url.includes('bandit') || url.includes('localhost') || url.includes('repo')) {
-      const banditHost = allMachines['bandit.labs.overthewire.org'];
-      const banditRepoNode = banditHost
-        ? resolveNode(banditHost.root, '/home/bandit27-git/repo/.git/repo.json', true)
-        : null;
-      if (banditRepoNode && banditRepoNode.type === 'file') {
-        sourceRepo = JSON.parse(banditRepoNode.content) as VirtualGitRepo;
-      } else {
-        sourceRepo = createSeededGitRepos()['bandit-repo'];
+    } else {
+      const gitUserMatch = url.match(/(bandit\d+-git)/);
+      const repoUser = gitUserMatch ? gitUserMatch[1] : 'bandit27-git';
+      if (banditHost) {
+        const banditRepoNode = resolveNode(banditHost.root, `/home/${repoUser}/repo/.git/repo.json`, true);
+        if (banditRepoNode && banditRepoNode.type === 'file') {
+          sourceRepo = JSON.parse(banditRepoNode.content) as VirtualGitRepo;
+        }
+      }
+      if (!sourceRepo) {
+        sourceRepo = seeded[repoUser] || seeded['bandit27-git'];
       }
     }
 
     if (!sourceRepo) {
-      sourceRepo = createSeededGitRepos()['bandit-repo'];
+      return { lines: [makeLine(`fatal: repository '${url}' does not exist`, 'error')], success: false };
     }
 
     const parentInfo = resolveParentDir(machine.root, absDest);
@@ -298,6 +398,7 @@ export function runGitCommand(
 
   if (sub === 'branch') {
     const createName = args[1] && !args[1].startsWith('-') ? args[1] : null;
+    const showRemote = args.includes('-r') || args.includes('-a');
     if (createName) {
       if (repo.branches[createName]) {
         return { lines: [makeLine(`fatal: a branch named '${createName}' already exists`, 'error')], success: false };
@@ -309,6 +410,11 @@ export function runGitCommand(
     const lines = Object.keys(repo.branches).map((b) =>
       b === repo.currentBranch ? makeLine(`* ${b}`, 'success', true) : makeLine(`  ${b}`, 'default')
     );
+    if (showRemote) {
+      Object.keys(repo.branches).forEach((b) =>
+        lines.push(makeLine(`  remotes/origin/${b}`, 'error'))
+      );
+    }
     return { lines, success: true };
   }
 
@@ -330,13 +436,14 @@ export function runGitCommand(
       return { lines: [makeLine(`Switched to a new branch '${target}'`, 'success')], success: true };
     }
 
-    if (repo.branches[target]) {
-      repo.currentBranch = target;
-      const hashes = repo.branches[target];
+    const cleanTarget = target.replace(/^origin\//, '');
+    if (repo.branches[cleanTarget]) {
+      repo.currentBranch = cleanTarget;
+      const hashes = repo.branches[cleanTarget];
       const latest = repo.commits[hashes[hashes.length - 1]];
       if (latest) syncWorkingTreeFromCommit(machine, repoRootPath, latest.files, user, group);
       saveRepo(machine, repoRootPath, repo, user, group);
-      return { lines: [makeLine(`Switched to branch '${target}'`, 'success')], success: true };
+      return { lines: [makeLine(`Switched to branch '${cleanTarget}'`, 'success')], success: true };
     }
 
     const tagHash = repo.tags[target];
@@ -359,7 +466,8 @@ export function runGitCommand(
 
     const reversed = [...hashes].reverse();
     const out: TerminalLine[] = [];
-    for (const h of reversed) {
+    for (let idx = 0; idx < reversed.length; idx++) {
+      const h = reversed[idx];
       const c = repo.commits[h];
       if (!c) continue;
       out.push(makeLine(`commit ${c.hash}`, 'warning', true));
@@ -368,13 +476,28 @@ export function runGitCommand(
       out.push(makeLine(''));
       out.push(makeLine(`    ${c.message}`, 'default'));
       if (showPatch) {
+        const prevCommit = idx + 1 < reversed.length ? repo.commits[reversed[idx + 1]] : null;
         out.push(makeLine(''));
-        for (const [f, content] of Object.entries(c.files)) {
-          out.push(makeLine(`+++ b/${f}`, 'accent'));
-          content
-            .trimEnd()
-            .split('\n')
-            .forEach((line) => out.push(makeLine(`+${line}`, 'success')));
+        const allFiles = Array.from(
+          new Set([...Object.keys(prevCommit?.files || {}), ...Object.keys(c.files)])
+        );
+        for (const f of allFiles) {
+          const oldContent = prevCommit?.files[f] || '';
+          const newContent = c.files[f] || '';
+          if (oldContent === newContent) continue;
+          out.push(makeLine(`diff --git a/${f} b/${f}`, 'accent'));
+          if (oldContent) {
+            oldContent
+              .trimEnd()
+              .split('\n')
+              .forEach((line) => out.push(makeLine(`-${line}`, 'error')));
+          }
+          if (newContent) {
+            newContent
+              .trimEnd()
+              .split('\n')
+              .forEach((line) => out.push(makeLine(`+${line}`, 'success')));
+          }
         }
       }
       out.push(makeLine(''));
@@ -417,12 +540,8 @@ export function runGitCommand(
       for (const k of allKeys) {
         if (aFiles[k] !== bFiles[k]) {
           out.push(makeLine(`diff --git a/${k} b/${k}`, 'accent'));
-          if (aFiles[k]) {
-            aFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`-${l}`, 'error')));
-          }
-          if (bFiles[k]) {
-            bFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`+${l}`, 'success')));
-          }
+          if (aFiles[k]) aFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`-${l}`, 'error')));
+          if (bFiles[k]) bFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`+${l}`, 'success')));
         }
       }
       return { lines: out, success: true };
@@ -437,12 +556,8 @@ export function runGitCommand(
     for (const k of allKeys) {
       if (headFiles[k] !== workingFiles[k]) {
         out.push(makeLine(`diff --git a/${k} b/${k}`, 'accent'));
-        if (headFiles[k]) {
-          headFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`-${l}`, 'error')));
-        }
-        if (workingFiles[k]) {
-          workingFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`+${l}`, 'success')));
-        }
+        if (headFiles[k]) headFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`-${l}`, 'error')));
+        if (workingFiles[k]) workingFiles[k].trimEnd().split('\n').forEach((l) => out.push(makeLine(`+${l}`, 'success')));
       }
     }
     return { lines: out, success: true };
@@ -453,12 +568,8 @@ export function runGitCommand(
     const headHashes = repo.branches[repo.currentBranch] || [];
     const headFiles = repo.commits[headHashes[headHashes.length - 1]]?.files || {};
     const stagedKeys = Object.keys(repo.staged);
-    const untracked = Object.keys(working).filter(
-      (k) => !(k in headFiles) && !(k in repo.staged)
-    );
-    const modified = Object.keys(working).filter(
-      (k) => k in headFiles && working[k] !== headFiles[k] && !(k in repo.staged)
-    );
+    const untracked = Object.keys(working).filter((k) => !(k in headFiles) && !(k in repo.staged));
+    const modified = Object.keys(working).filter((k) => k in headFiles && working[k] !== headFiles[k] && !(k in repo.staged));
 
     const out: TerminalLine[] = [makeLine(`On branch ${repo.currentBranch}`, 'default')];
     if (stagedKeys.length > 0) {
@@ -482,16 +593,12 @@ export function runGitCommand(
   if (sub === 'add') {
     const force = args.includes('-f') || args.includes('--force');
     const targets = args.slice(1).filter((a) => !a.startsWith('-'));
-    if (targets.length === 0) {
-      return { lines: [makeLine('Nothing specified, nothing added.', 'muted')], success: true };
-    }
+    if (targets.length === 0) return { lines: [makeLine('Nothing specified, nothing added.', 'muted')], success: true };
+
     const working = collectWorkingFiles(machine, repoRootPath);
     const ignoreRules = repo.gitignore || [];
     const isIgnored = (name: string) =>
-      ignoreRules.some((rule) => {
-        if (rule.startsWith('*.')) return name.endsWith(rule.slice(1));
-        return name === rule || name.endsWith('/' + rule);
-      });
+      ignoreRules.some((rule) => (rule.startsWith('*.') ? name.endsWith(rule.slice(1)) : name === rule || name.endsWith('/' + rule)));
 
     for (const t of targets) {
       if (t === '.' || t === '-A') {
@@ -506,7 +613,7 @@ export function runGitCommand(
         if (isIgnored(clean) && !force) {
           return {
             lines: [
-              makeLine(`The following paths are ignored by one of your .gitignore files:`, 'warning'),
+              makeLine('The following paths are ignored by one of your .gitignore files:', 'warning'),
               makeLine(clean, 'warning'),
               makeLine('hint: Use -f if you really want to add them.', 'muted'),
             ],
@@ -553,9 +660,26 @@ export function runGitCommand(
   }
 
   if (sub === 'push') {
+    const headHashes = repo.branches[repo.currentBranch] || [];
+    const latestFiles = repo.commits[headHashes[headHashes.length - 1]]?.files || {};
+
+    if (repo.requireKeyFileContent) {
+      const keyContent = (latestFiles['key.txt'] || '').trim();
+      if (keyContent !== repo.requireKeyFileContent) {
+        return {
+          lines: [
+            makeLine('remote: ### Attempting to validate files... ####', 'muted'),
+            makeLine('remote: Error: key.txt must contain "May I come in?" and be committed to master.', 'error'),
+            makeLine(`! [remote rejected] ${repo.currentBranch} -> ${repo.currentBranch} (pre-receive hook declined)`, 'error'),
+          ],
+          success: false,
+        };
+      }
+    }
+
     const lines = [
-      makeLine(`Enumerating objects: 5, done.`, 'muted'),
-      makeLine(`Writing objects: 100% (3/3), 312 bytes | 312.00 KiB/s, done.`, 'muted'),
+      makeLine('Enumerating objects: 5, done.', 'muted'),
+      makeLine('Writing objects: 100% (3/3), 312 bytes | 312.00 KiB/s, done.', 'muted'),
       ...(repo.pushHookMessage || []).map((m) => makeLine(m, 'accent')),
       makeLine(`To ${repo.remoteUrl || 'origin'}`, 'default'),
       makeLine(`   -> ${repo.currentBranch}`, 'success'),
@@ -564,7 +688,7 @@ export function runGitCommand(
   }
 
   return {
-    lines: [makeLine(`git: '${sub}' is not a git command. See 'git' for supported commands.`, 'error')],
+    lines: [makeLine(`git: '${sub}' is not a git command.`, 'error')],
     success: false,
   };
 }
