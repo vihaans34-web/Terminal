@@ -21,7 +21,7 @@ interface TerminalViewportProps {
   onCloseBlender: (tabId: string) => void;
   onBlenderRender: (tabId: string) => void;
   onCloseOpencode: (tabId: string) => void;
-  onOpencodeWriteAgentsMd: (tabId: string, content: string) => void;
+  onOpencodeUpdateMachine: (tabId: string, updatedMachine: HostMachine) => void;
 }
 
 const TONE_CLASS: Record<SegmentTone, string> = {
@@ -87,7 +87,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   onCloseBlender,
   onBlenderRender,
   onCloseOpencode,
-  onOpencodeWriteAgentsMd,
+  onOpencodeUpdateMachine,
 }) => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [inputValue, setInputValue] = useState<string>(() =>
@@ -526,20 +526,12 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           onRenderFrame={() => onBlenderRender(activeTab.id)}
         />
       ) : activeTab.opencodeOpen ? (
-        (() => {
-          const frame = getActiveFrame(activeTab);
-          const machine = machines[frame.machineId];
-          const home = machine.users[frame.user]?.home || `/home/${frame.user}`;
-          return (
-            <OpencodeViewport
-              machine={machine}
-              cwd={frame.cwd}
-              home={home}
-              onWriteAgentsMd={(content) => onOpencodeWriteAgentsMd(activeTab.id, content)}
-              onQuit={() => onCloseOpencode(activeTab.id)}
-            />
-          );
-        })()
+        <OpencodeViewport
+          machines={machines}
+          activeTab={activeTab}
+          onUpdateMachine={(updated) => onOpencodeUpdateMachine(activeTab.id, updated)}
+          onQuit={() => onCloseOpencode(activeTab.id)}
+        />
       ) : activeTab.editor ? (
         <div className="flex flex-1 flex-col min-h-0 font-mono text-[13px]">
           <textarea

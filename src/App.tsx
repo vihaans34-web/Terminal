@@ -315,24 +315,11 @@ export default function App() {
     );
   };
 
-  const handleOpencodeWriteAgentsMd = (tabId: string, content: string) => {
-    const targetTab = tabs.find((t) => t.id === tabId);
-    if (!targetTab) return;
-    const frame = getActiveFrame(targetTab);
-    const cloned = JSON.parse(JSON.stringify(machines)) as Record<string, HostMachine>;
-    const machine = cloned[frame.machineId];
-    const userObj = machine.users[frame.user];
-    const outPath = frame.cwd === '/' ? '/AGENTS.md' : `${frame.cwd}/AGENTS.md`;
-    writeFileAtPath(
-      machine,
-      outPath,
-      content,
-      frame.user,
-      userObj?.group || 'staff',
-      false,
-      '0644'
-    );
-    setMachines(cloned);
+  const handleOpencodeUpdateMachine = (_tabId: string, updatedMachine: HostMachine) => {
+    setMachines((prev) => ({
+      ...prev,
+      [updatedMachine.id]: updatedMachine,
+    }));
   };
 
   return (
@@ -354,7 +341,7 @@ export default function App() {
         onCloseBlender={handleCloseBlender}
         onBlenderRender={handleBlenderRender}
         onCloseOpencode={handleCloseOpencode}
-        onOpencodeWriteAgentsMd={handleOpencodeWriteAgentsMd}
+        onOpencodeUpdateMachine={handleOpencodeUpdateMachine}
       />
     </main>
   );

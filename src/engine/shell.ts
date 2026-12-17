@@ -2378,9 +2378,17 @@ function runSingleCommand(
       ]);
     }
 
-    const targetSpec = positional[0];
+    let targetSpec = positional[0];
     const remoteCmdParts = positional.slice(1);
-    const [parsedUser, parsedHost] = targetSpec.includes('@') ? targetSpec.split('@') : [null, targetSpec];
+    if (targetSpec.startsWith('ssh://')) {
+      targetSpec = targetSpec.slice('ssh://'.length).split('/')[0];
+    }
+    const [parsedUser, rawHostPart] = targetSpec.includes('@') ? targetSpec.split('@') : [null, targetSpec];
+    const colonMatch = rawHostPart.match(/^(.+):(\d+)$/);
+    const parsedHost = colonMatch ? colonMatch[1] : rawHostPart;
+    if (colonMatch && explicitPort === null) {
+      explicitPort = parseInt(colonMatch[2], 10) || 22;
+    }
 
     const sshConfigs = parseSshConfig(machine, home);
     const matchedConfig = sshConfigs.find((c) => c.hostPattern.toLowerCase() === parsedHost.toLowerCase());
