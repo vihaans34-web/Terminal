@@ -217,7 +217,7 @@ Host atlas
                 ),
                 file(
                   'readme.txt',
-                  `Welcome to RelayTerm!\n\nConnect to Bandit: ssh bandit0@bandit.labs.overthewire.org -p 2220 (password: bandit0)\n`,
+                  `Welcome to Terminal!\n\nConnect to Bandit: ssh bandit0@bandit.labs.overthewire.org -p 2220 (password: bandit0)\n`,
                   '0644',
                   'guest',
                   'staff'

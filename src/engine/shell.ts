@@ -12,8 +12,11 @@ import {
 import { BANDIT17_PRIVATE_KEY, formatXxdDump } from '../data/virtualSystems';
 import { runGitCommand } from './git';
 import {
+  installOpencodeToVfs,
   isBlenderInstalled,
+  isOpencodeInstalled,
   runBlenderCli,
+  runOpencodeCli,
   runPackageManagerCommand,
 } from './packages';
 import {
@@ -1642,12 +1645,55 @@ function runSingleCommand(
     return ok([textLine(`Connected to ${host}:${port}`, 'muted')]);
   }
 
+  if (cmd === 'curl') {
+    const url = args.find((a) => !a.startsWith('-'));
+    if (!url) return fail('curl: try \'curl --help\' or provide a URL');
+    if (url.includes('opencode.ai/install') || url.includes('opencode')) {
+      return ok([
+        textLine('#!/bin/bash', 'muted'),
+        textLine('echo "Downloading opencode 0.15.2..."', 'default'),
+        textLine('__install_opencode__', 'muted'),
+      ]);
+    }
+    return ok([textLine(`<!doctype html><html><body>200 OK (${url})</body></html>`, 'default')]);
+  }
+
   if (cmd === 'bash' || cmd === 'sh') {
     if (args[0] === '-c' && args[1]) {
       const res = runShellStatement(args[1], machines, tab);
       return { tab: res.tab, output: [], success: true, shouldResetWorld: res.shouldResetWorld };
     }
     if (args.length === 0) {
+      if (stdin !== null) {
+        let curTab = tab;
+        for (const rawLine of stdin.split('\n')) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith('#')) continue;
+          if (line === '__install_opencode__') {
+            const curFrame = getActiveFrame(curTab);
+            const curMachine = machines[curFrame.machineId];
+            const curUserObj = curMachine.users[curFrame.user];
+            const curHome = curUserObj?.home || `/home/${curFrame.user}`;
+            const curGroup = curUserObj?.group || 'staff';
+            installOpencodeToVfs(curMachine, 'curl', curHome, curFrame.user, curGroup);
+            curTab = {
+              ...curTab,
+              lines: [
+                ...curTab.lines,
+                textLine(
+                  `OpenCode 0.15.2 installed to ${curHome}/.opencode/bin/opencode. Run "opencode" to launch.`,
+                  'success',
+                  true
+                ),
+              ],
+            };
+            continue;
+          }
+          const res = runShellStatement(line, machines, curTab);
+          curTab = res.tab;
+        }
+        return { tab: curTab, output: [], success: true };
+      }
       return ok([textLine('Interactive subshell active (RelayShell POSIX mode).', 'muted')]);
     }
     const scriptPath = normalizePath(args[0], frame.cwd, home);
@@ -1705,9 +1751,12 @@ function runSingleCommand(
     cmd === 'flatpak' ||
     cmd === 'dnf' ||
     cmd === 'pacman' ||
-    cmd === 'pkg'
+    cmd === 'pkg' ||
+    cmd === 'npm' ||
+    cmd === 'bun' ||
+    cmd === 'pnpm'
   ) {
-    const pkgRes = runPackageManagerCommand(cmd, args, machine);
+    const pkgRes = runPackageManagerCommand(cmd, args, machine, home, frame.user, group);
     return { tab, output: pkgRes.lines, success: pkgRes.success };
   }
 
@@ -1722,6 +1771,15 @@ function runSingleCommand(
         return ok([textLine(cmd === 'whereis' ? `blender: ${path} /usr/share/blender` : path)]);
       }
       return fail(cmd === 'whereis' ? 'blender:' : `which: no ${target} in (/usr/local/bin:/usr/bin:/bin)`);
+    }
+    if (target === 'opencode' || target === 'open-code') {
+      if (isOpencodeInstalled(machine, home)) {
+        const path = resolveNode(machine.root, '/usr/local/bin/opencode', true)
+          ? '/usr/local/bin/opencode'
+          : '/usr/bin/opencode';
+        return ok([textLine(cmd === 'whereis' ? `opencode: ${path} /usr/share/opencode` : path)]);
+      }
+      return fail(cmd === 'whereis' ? 'opencode:' : `which: no ${target} in (/usr/local/bin:/usr/bin:/bin)`);
     }
     if (ALL_COMMANDS.includes(target)) {
       return ok([textLine(`/usr/bin/${target}`)]);
@@ -1739,6 +1797,18 @@ function runSingleCommand(
       };
     }
     return { tab, output: blenderRes.lines, success: blenderRes.success };
+  }
+
+  if (cmd === 'opencode' || cmd === 'open-code') {
+    const ocRes = runOpencodeCli(args, machine, frame.cwd, home);
+    if (ocRes.openTui) {
+      return {
+        tab: { ...tab, opencodeOpen: true },
+        output: ocRes.lines,
+        success: true,
+      };
+    }
+    return { tab, output: ocRes.lines, success: ocRes.success };
   }
 
   if (cmd === 'whoami') return ok([textLine(frame.user, 'default')]);
@@ -2237,8 +2307,10 @@ function runSingleCommand(
       textLine('    git clone, status, log, show, diff, branch, checkout, tag, add -f, commit, push'),
       textLine(''),
       textLine('  Packages & Apps:', 'default', true),
+      textLine('    curl -fsSL https://opencode.ai/install | bash     Install OpenCode CLI/TUI'),
+      textLine('    npm i -g opencode-ai | brew install opencode      Also supports apt/snap/pacman'),
       textLine('    sudo apt install blender | brew install blender   Install Blender 4.3.2'),
-      textLine('    blender, blender --version, blender -b -f 1       Launch or render via CLI'),
+      textLine('    opencode, blender, blender -b -f 1                Launch or run installed apps'),
     ]);
   }
 
@@ -2308,9 +2380,16 @@ export const ALL_COMMANDS = [
   'flatpak',
   'dnf',
   'pacman',
+  'pkg',
+  'npm',
+  'bun',
+  'pnpm',
+  'curl',
   'which',
   'whereis',
   'blender',
+  'opencode',
+  'open-code',
   'xxd',
   'gzip',
   'zcat',

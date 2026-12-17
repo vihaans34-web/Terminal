@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { HostMachine, SegmentTone, TerminalTab } from '../types/terminal';
 import { autocompleteInput, buildPromptSegments, getActiveFrame } from '../engine/shell';
 import { BlenderViewport } from './BlenderViewport';
+import { OpencodeViewport } from './OpencodeViewport';
 
 interface TerminalViewportProps {
   tabs: TerminalTab[];
@@ -19,6 +20,8 @@ interface TerminalViewportProps {
   onEditorShellEscape: (tabId: string, shellCmd?: string) => void;
   onCloseBlender: (tabId: string) => void;
   onBlenderRender: (tabId: string) => void;
+  onCloseOpencode: (tabId: string) => void;
+  onOpencodeWriteAgentsMd: (tabId: string, content: string) => void;
 }
 
 const TONE_CLASS: Record<SegmentTone, string> = {
@@ -37,6 +40,36 @@ const TONE_CLASS: Record<SegmentTone, string> = {
   'prompt-path': 'text-indigo-300',
 };
 
+const STORAGE_KEY_INPUT_DRAFTS = 'terminal_input_drafts_v1';
+const STORAGE_KEY_EDITOR_DRAFTS = 'terminal_editor_drafts_v1';
+
+function readDraftMap(key: string): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, string>;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return {};
+}
+
+function writeDraftValue(storageKey: string, entryKey: string, value: string | null) {
+  try {
+    const map = readDraftMap(storageKey);
+    if (value === null || value === '') {
+      delete map[entryKey];
+    } else {
+      map[entryKey] = value;
+    }
+    localStorage.setItem(storageKey, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   tabs,
   activeTabId,
@@ -53,9 +86,15 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   onEditorShellEscape,
   onCloseBlender,
   onBlenderRender,
+  onCloseOpencode,
+  onOpencodeWriteAgentsMd,
 }) => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
-  const [inputValue, setInputValue] = useState('');
+  const [inputValue, setInputValue] = useState<string>(() =>
+    activeTab?.pendingInteraction?.kind === 'ssh-password'
+      ? ''
+      : readDraftMap(STORAGE_KEY_INPUT_DRAFTS)[activeTab?.id || ''] || ''
+  );
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [suggestions, setSuggestions] = useState<string[]>([]);
 
@@ -72,7 +111,9 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
 
   useEffect(() => {
     if (activeTab?.editor) {
-      setEditorDraft(activeTab.editor.content);
+      const draftKey = `${activeTab.id}:${activeTab.editor.filePath}`;
+      const savedDraft = readDraftMap(STORAGE_KEY_EDITOR_DRAFTS)[draftKey];
+      setEditorDraft(typeof savedDraft === 'string' ? savedDraft : activeTab.editor.content);
       setViSubMode(activeTab.editor.mode === 'nano' ? 'insert' : 'normal');
       setExInput('');
       setEditorNotice(
@@ -83,7 +124,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           : `Editing ${activeTab.editor.filePath} — Ctrl+S save, Esc exit`
       );
     }
-  }, [activeTab?.editor]);
+  }, [activeTab?.id, activeTab?.editor]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -94,11 +135,30 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   useEffect(() => {
     setSuggestions([]);
     setHistoryIndex(-1);
-    setInputValue('');
-    if (!activeTab?.editor && !activeTab?.blenderOpen) {
+    const saved =
+      activeTab?.pendingInteraction?.kind === 'ssh-password'
+        ? ''
+        : readDraftMap(STORAGE_KEY_INPUT_DRAFTS)[activeTabId] || '';
+    setInputValue(saved);
+    if (!activeTab?.editor && !activeTab?.blenderOpen && !activeTab?.opencodeOpen) {
       inputRef.current?.focus();
     }
-  }, [activeTabId, activeTab?.editor, activeTab?.blenderOpen]);
+  }, [activeTabId, activeTab?.editor, activeTab?.blenderOpen, activeTab?.opencodeOpen]);
+
+  useEffect(() => {
+    if (!activeTab || activeTab.pendingInteraction?.kind === 'ssh-password') return;
+    writeDraftValue(STORAGE_KEY_INPUT_DRAFTS, activeTab.id, inputValue);
+  }, [inputValue, activeTab?.id, activeTab?.pendingInteraction]);
+
+  useEffect(() => {
+    if (!activeTab?.editor) return;
+    const draftKey = `${activeTab.id}:${activeTab.editor.filePath}`;
+    if (editorDraft === activeTab.editor.content) {
+      writeDraftValue(STORAGE_KEY_EDITOR_DRAFTS, draftKey, null);
+    } else {
+      writeDraftValue(STORAGE_KEY_EDITOR_DRAFTS, draftKey, editorDraft);
+    }
+  }, [editorDraft, activeTab?.id, activeTab?.editor]);
 
   useEffect(() => {
     if (viSubMode === 'command') {
@@ -118,6 +178,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     e?.preventDefault();
     const val = inputValue;
     setInputValue('');
+    writeDraftValue(STORAGE_KEY_INPUT_DRAFTS, activeTab.id, null);
     setHistoryIndex(-1);
     setSuggestions([]);
     onExecuteCommand(activeTab.id, val);
@@ -149,7 +210,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   };
 
   const handleTerminalPaste = (e: React.ClipboardEvent) => {
-    if (activeTab.editor || activeTab.blenderOpen) return;
+    if (activeTab.editor || activeTab.blenderOpen || activeTab.opencodeOpen) return;
     const text = e.clipboardData?.getData('text');
     if (typeof text !== 'string' || text.length === 0) return;
     e.preventDefault();
@@ -157,7 +218,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   };
 
   const handleContainerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (activeTab.editor || activeTab.blenderOpen) return;
+    if (activeTab.editor || activeTab.blenderOpen || activeTab.opencodeOpen) return;
 
     const key = e.key.toLowerCase();
     const selText = window.getSelection()?.toString() || '';
@@ -301,6 +362,12 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     }
   };
 
+  const clearActiveEditorDraft = () => {
+    if (activeTab.editor) {
+      writeDraftValue(STORAGE_KEY_EDITOR_DRAFTS, `${activeTab.id}:${activeTab.editor.filePath}`, null);
+    }
+  };
+
   const handleExSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cmd = exInput.trim();
@@ -308,17 +375,22 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     setViSubMode('normal');
 
     if (cmd === 'q' || cmd === 'q!') {
+      clearActiveEditorDraft();
       onCloseEditor(activeTab.id);
     } else if (cmd === 'w') {
+      clearActiveEditorDraft();
       onSaveEditor(activeTab.id, editorDraft, false);
       setEditorNotice(`"${activeTab.editor?.filePath}" written`);
     } else if (cmd === 'wq' || cmd === 'x') {
+      clearActiveEditorDraft();
       onSaveEditor(activeTab.id, editorDraft, true);
     } else if (cmd.startsWith('e ')) {
+      clearActiveEditorDraft();
       onEditorOpenFile(activeTab.id, cmd.slice(2).trim());
     } else if (cmd.startsWith('set shell=')) {
       setEditorNotice(`shell=${cmd.slice('set shell='.length).trim()}`);
     } else if (cmd === 'shell' || cmd === 'sh' || cmd.startsWith('!')) {
+      clearActiveEditorDraft();
       const shellCmd = cmd.startsWith('!') ? cmd.slice(1).trim() : undefined;
       onEditorShellEscape(activeTab.id, shellCmd);
     } else {
@@ -332,9 +404,11 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
     if (activeTab.editor.mode === 'nano') {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
+        clearActiveEditorDraft();
         onSaveEditor(activeTab.id, editorDraft, true);
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        clearActiveEditorDraft();
         onCloseEditor(activeTab.id);
       }
       return;
@@ -344,6 +418,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
       if (e.ctrlKey || e.metaKey) return;
       if (e.key === 'q') {
         e.preventDefault();
+        clearActiveEditorDraft();
         onCloseEditor(activeTab.id);
       } else if (e.key === ':') {
         e.preventDefault();
@@ -444,12 +519,27 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
         </button>
       </div>
 
-      {/* Blender 3D Viewport, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}
+      {/* Blender 3D Viewport, OpenCode TUI, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}
       {activeTab.blenderOpen ? (
         <BlenderViewport
           onQuit={() => onCloseBlender(activeTab.id)}
           onRenderFrame={() => onBlenderRender(activeTab.id)}
         />
+      ) : activeTab.opencodeOpen ? (
+        (() => {
+          const frame = getActiveFrame(activeTab);
+          const machine = machines[frame.machineId];
+          const home = machine.users[frame.user]?.home || `/home/${frame.user}`;
+          return (
+            <OpencodeViewport
+              machine={machine}
+              cwd={frame.cwd}
+              home={home}
+              onWriteAgentsMd={(content) => onOpencodeWriteAgentsMd(activeTab.id, content)}
+              onQuit={() => onCloseOpencode(activeTab.id)}
+            />
+          );
+        })()
       ) : activeTab.editor ? (
         <div className="flex flex-1 flex-col min-h-0 font-mono text-[13px]">
           <textarea
@@ -491,7 +581,10 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
               {activeTab.editor.mode !== 'more' && (
                 <button
                   type="button"
-                  onClick={() => onSaveEditor(activeTab.id, editorDraft, true)}
+                  onClick={() => {
+                    clearActiveEditorDraft();
+                    onSaveEditor(activeTab.id, editorDraft, true);
+                  }}
                   className="text-emerald-400 hover:text-emerald-300"
                 >
                   Save & Quit
@@ -499,7 +592,10 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => onCloseEditor(activeTab.id)}
+                onClick={() => {
+                  clearActiveEditorDraft();
+                  onCloseEditor(activeTab.id);
+                }}
                 className="text-slate-400 hover:text-slate-200"
               >
                 Quit

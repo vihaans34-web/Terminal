@@ -10,6 +10,13 @@ import { HostMachine, TerminalTab } from './types/terminal';
 import { TerminalViewport } from './components/TerminalViewport';
 
 const STORAGE_KEY_MACHINES = 'relayterm_virtual_machines_v3';
+const STORAGE_KEY_SESSION = 'terminal_session_v1';
+const MAX_PERSISTED_LINES = 1500;
+
+interface SavedSession {
+  tabs: TerminalTab[];
+  activeTabId: string;
+}
 
 function createInitialTab(id = 'tab-1'): TerminalTab {
   return {
@@ -54,10 +61,60 @@ function loadSavedMachines(): Record<string, HostMachine> {
   return createInitialMachines();
 }
 
+function loadSavedSession(machines: Record<string, HostMachine>): SavedSession {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_SESSION);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedSession>;
+      if (Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
+        const validTabs = parsed.tabs.filter((t): t is TerminalTab => {
+          if (!t || typeof t.id !== 'string' || !Array.isArray(t.stack) || t.stack.length === 0) {
+            return false;
+          }
+          const top = t.stack[t.stack.length - 1];
+          return Boolean(machines[top.machineId]?.users[top.user]);
+        });
+        if (validTabs.length > 0) {
+          const activeId =
+            typeof parsed.activeTabId === 'string' && validTabs.some((t) => t.id === parsed.activeTabId)
+              ? parsed.activeTabId
+              : validTabs[0].id;
+          return { tabs: validTabs, activeTabId: activeId };
+        }
+      }
+    }
+  } catch {
+    // Fall back to fresh tab
+  }
+  const initialTab = createInitialTab('tab-1');
+  return { tabs: [initialTab], activeTabId: initialTab.id };
+}
+
+function persistSession(tabs: TerminalTab[], activeTabId: string) {
+  const serialize = (maxLines: number) =>
+    JSON.stringify({
+      tabs: tabs.map((t) => ({
+        ...t,
+        lines: t.lines.length > maxLines ? t.lines.slice(-maxLines) : t.lines,
+      })),
+      activeTabId,
+    });
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSION, serialize(MAX_PERSISTED_LINES));
+  } catch {
+    try {
+      localStorage.setItem(STORAGE_KEY_SESSION, serialize(300));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+}
+
 export default function App() {
   const [machines, setMachines] = useState<Record<string, HostMachine>>(loadSavedMachines);
-  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createInitialTab('tab-1')]);
-  const [activeTabId, setActiveTabId] = useState<string>('tab-1');
+  const [initialSession] = useState<SavedSession>(() => loadSavedSession(machines));
+  const [tabs, setTabs] = useState<TerminalTab[]>(initialSession.tabs);
+  const [activeTabId, setActiveTabId] = useState<string>(initialSession.activeTabId);
 
   useEffect(() => {
     try {
@@ -66,6 +123,10 @@ export default function App() {
       // Ignore quota errors
     }
   }, [machines]);
+
+  useEffect(() => {
+    persistSession(tabs, activeTabId);
+  }, [tabs, activeTabId]);
 
   const handleExecuteCommand = (tabId: string, rawInput: string) => {
     const targetTab = tabs.find((t) => t.id === tabId);
@@ -240,6 +301,40 @@ export default function App() {
     setMachines(cloned);
   };
 
+  const handleCloseOpencode = (tabId: string) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              opencodeOpen: false,
+              lines: [...t.lines, textLine('OpenCode session closed.', 'muted')],
+            }
+          : t
+      )
+    );
+  };
+
+  const handleOpencodeWriteAgentsMd = (tabId: string, content: string) => {
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (!targetTab) return;
+    const frame = getActiveFrame(targetTab);
+    const cloned = JSON.parse(JSON.stringify(machines)) as Record<string, HostMachine>;
+    const machine = cloned[frame.machineId];
+    const userObj = machine.users[frame.user];
+    const outPath = frame.cwd === '/' ? '/AGENTS.md' : `${frame.cwd}/AGENTS.md`;
+    writeFileAtPath(
+      machine,
+      outPath,
+      content,
+      frame.user,
+      userObj?.group || 'staff',
+      false,
+      '0644'
+    );
+    setMachines(cloned);
+  };
+
   return (
     <main className="h-screen w-screen flex flex-col bg-[#0A0D12] overflow-hidden">
       <TerminalViewport
@@ -258,6 +353,8 @@ export default function App() {
         onEditorShellEscape={handleEditorShellEscape}
         onCloseBlender={handleCloseBlender}
         onBlenderRender={handleBlenderRender}
+        onCloseOpencode={handleCloseOpencode}
+        onOpencodeWriteAgentsMd={handleOpencodeWriteAgentsMd}
       />
     </main>
   );

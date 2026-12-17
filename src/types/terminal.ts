@@ -144,6 +144,7 @@ export interface TerminalTab {
   pendingInteraction: PendingInteraction | null;
   editor: EditorState | null;
   blenderOpen?: boolean;
+  opencodeOpen?: boolean;
 }
 
 export interface VirtualWorldState {

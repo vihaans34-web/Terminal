@@ -1,5 +1,5 @@
 {
-  "name": "RelayTerm",
+  "name": "Terminal",
   "description": "Standalone browser-native terminal emulator with virtual filesystems, POSIX ls -al inspection, and interactive SSH sessions without Linux.",
   "requestFramePermissions": [],
   "majorCapabilities": []

@@ -47,6 +47,104 @@ export function isBlenderInstalled(machine: HostMachine): boolean {
   });
 }
 
+export function isOpencodeInstalled(machine: HostMachine, home?: string): boolean {
+  const binPaths = ['/usr/bin/opencode', '/usr/local/bin/opencode', '/snap/bin/opencode'];
+  if (home) {
+    binPaths.push(`${home}/.opencode/bin/opencode`);
+  }
+  return binPaths.some((p) => {
+    const n = resolveNode(machine.root, p, true);
+    return n !== null && n.type === 'file';
+  });
+}
+
+export function installOpencodeToVfs(
+  machine: HostMachine,
+  manager: string,
+  home = '/home/guest',
+  user = 'guest',
+  group = 'staff'
+): void {
+  const binPath =
+    manager === 'curl'
+      ? `${home}/.opencode/bin/opencode`
+      : manager === 'brew' || manager === 'npm' || manager === 'bun' || manager === 'pnpm'
+      ? '/usr/local/bin/opencode'
+      : manager === 'snap'
+      ? '/snap/bin/opencode'
+      : '/usr/bin/opencode';
+
+  ensureDirPath(machine, '/usr/bin');
+  ensureDirPath(machine, '/usr/local/bin');
+  ensureDirPath(machine, '/snap/bin');
+  ensureDirPath(machine, '/usr/share/opencode');
+  ensureDirPath(machine, `${home}/.opencode/bin`, user, group);
+  ensureDirPath(machine, `${home}/.config/opencode`, user, group);
+
+  const script = '#!/bin/sh\n# OpenCode 0.15.2 CLI binary\nexec opencode "$@"\n';
+  writeFileAtPath(machine, binPath, script, 'root', 'root', false, '0755');
+  writeFileAtPath(machine, '/usr/local/bin/opencode', script, 'root', 'root', false, '0755');
+  writeFileAtPath(machine, '/usr/bin/opencode', script, 'root', 'root', false, '0755');
+  writeFileAtPath(
+    machine,
+    `${home}/.opencode/bin/opencode`,
+    script,
+    user,
+    group,
+    false,
+    '0755'
+  );
+  writeFileAtPath(
+    machine,
+    '/usr/share/opencode/README.md',
+    'OpenCode 0.15.2\nTerminal-native coding agent & workspace CLI.\n',
+    'root',
+    'root',
+    false,
+    '0644'
+  );
+  if (!resolveNode(machine.root, `${home}/.config/opencode/opencode.json`, true)) {
+    writeFileAtPath(
+      machine,
+      `${home}/.config/opencode/opencode.json`,
+      '{\n  "$schema": "https://opencode.ai/config.json",\n  "theme": "dark",\n  "autoupdate": true\n}\n',
+      user,
+      group,
+      false,
+      '0644'
+    );
+  }
+}
+
+export function removeOpencodeFromVfs(machine: HostMachine, home = '/home/guest'): boolean {
+  let removed = false;
+  for (const p of [
+    '/usr/bin/opencode',
+    '/usr/local/bin/opencode',
+    '/snap/bin/opencode',
+    `${home}/.opencode/bin/opencode`,
+  ]) {
+    const parentInfo = resolveParentDir(machine.root, p);
+    if (parentInfo && parentInfo.parent.children[parentInfo.name]) {
+      delete parentInfo.parent.children[parentInfo.name];
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+function isOpencodePackageName(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const clean = raw.toLowerCase().replace(/@latest$/, '');
+  return (
+    clean === 'opencode' ||
+    clean === 'open-code' ||
+    clean === 'opencode-ai' ||
+    clean === 'anomalyco/tap/opencode' ||
+    clean === 'sst/tap/opencode'
+  );
+}
+
 export function installBlenderToVfs(machine: HostMachine, manager: string): void {
   const binPath =
     manager === 'brew'
@@ -116,9 +214,14 @@ export function removeBlenderFromVfs(machine: HostMachine): boolean {
 export function runPackageManagerCommand(
   cmd: string,
   args: string[],
-  machine: HostMachine
+  machine: HostMachine,
+  home = '/home/guest',
+  user = 'guest',
+  group = 'staff'
 ): { lines: TerminalLine[]; success: boolean } {
-  const cleanArgs = args.filter((a) => a !== '-y' && a !== '--yes' && a !== '--classic');
+  const cleanArgs = args.filter(
+    (a) => a !== '-y' && a !== '--yes' && a !== '--classic' && a !== '-g' && a !== '--global'
+  );
   const sub = cleanArgs[0];
   const pkg = cleanArgs[1];
 
@@ -138,7 +241,8 @@ export function runPackageManagerCommand(
         lines: [
           line('Hit:1 https://packages.relayos.local/main stable InRelease', 'muted'),
           line('Get:2 https://packages.relayos.local/creative blender-4.3 InRelease [42.8 kB]', 'muted'),
-          line('Fetched 42.8 kB in 0s (1,240 kB/s)', 'default'),
+          line('Get:3 https://packages.relayos.local/dev opencode InRelease [18.4 kB]', 'muted'),
+          line('Fetched 61.2 kB in 0s (1,420 kB/s)', 'default'),
           line('Reading package lists... Done', 'success'),
           line('All packages are up to date.', 'muted'),
         ],
@@ -147,35 +251,75 @@ export function runPackageManagerCommand(
     }
 
     if (sub === 'search') {
-      if (!pkg || 'blender'.includes(pkg.toLowerCase())) {
-        return {
-          lines: [
-            line('Sorting... Done', 'muted'),
-            line('Full Text Search... Done', 'muted'),
-            line('blender/stable 4.3.2-1 relayos64', 'accent', true),
-            line('  Very fast and versatile 3D modeller/renderer', 'default'),
-          ],
-          success: true,
-        };
+      const q = (pkg || '').toLowerCase();
+      const results: TerminalLine[] = [
+        line('Sorting... Done', 'muted'),
+        line('Full Text Search... Done', 'muted'),
+      ];
+      if (!q || 'blender'.includes(q)) {
+        results.push(
+          line('blender/stable 4.3.2-1 relayos64', 'accent', true),
+          line('  Very fast and versatile 3D modeller/renderer', 'default')
+        );
       }
-      return { lines: [line('Sorting... Done', 'muted')], success: true };
+      if (!q || 'opencode'.includes(q) || 'open-code'.includes(q)) {
+        results.push(
+          line('opencode/stable 0.15.2-1 relayos64', 'accent', true),
+          line('  Open-source terminal coding assistant & repository explorer', 'default')
+        );
+      }
+      return { lines: results, success: true };
     }
 
     if (sub === 'list') {
-      const installed = isBlenderInstalled(machine);
+      const hasBlender = isBlenderInstalled(machine);
+      const hasOpencode = isOpencodeInstalled(machine, home);
+      const items: TerminalLine[] = [];
+      if (hasBlender) items.push(line('blender/stable,now 4.3.2-1 relayos64 [installed]', 'success'));
+      if (hasOpencode) items.push(line('opencode/stable,now 0.15.2-1 relayos64 [installed]', 'success'));
       return {
         lines: [
           line('Listing... Done', 'muted'),
-          ...(installed
-            ? [line('blender/stable,now 4.3.2-1 relayos64 [installed]', 'success')]
-            : [line('No user-installed packages found. Try: apt install blender', 'muted')]),
+          ...(items.length > 0
+            ? items
+            : [line('No user-installed packages found. Try: apt install opencode | blender', 'muted')]),
         ],
         success: true,
       };
     }
 
     if (sub === 'install') {
-      if (!pkg) return { lines: [line('E: Missing package name (try: apt install blender)', 'error')], success: false };
+      if (!pkg) {
+        return {
+          lines: [line('E: Missing package name (try: apt install opencode | apt install blender)', 'error')],
+          success: false,
+        };
+      }
+      if (isOpencodePackageName(pkg)) {
+        if (isOpencodeInstalled(machine, home)) {
+          return {
+            lines: [
+              line('Reading package lists... Done', 'muted'),
+              line('opencode is already the newest version (0.15.2-1).', 'success'),
+            ],
+            success: true,
+          };
+        }
+        installOpencodeToVfs(machine, 'apt', home, user, group);
+        return {
+          lines: [
+            line('Reading package lists... Done', 'muted'),
+            line('Building dependency tree... Done', 'muted'),
+            line('The following NEW packages will be installed:', 'default'),
+            line('  opencode', 'accent'),
+            line('Get:1 https://packages.relayos.local/dev opencode 0.15.2-1 [24.6 MB]', 'muted'),
+            line('Unpacking opencode (0.15.2-1) ...', 'default'),
+            line('Setting up opencode (0.15.2-1) ...', 'default'),
+            line('Installed OpenCode 0.15.2 to /usr/bin/opencode. Run "opencode" to launch.', 'success', true),
+          ],
+          success: true,
+        };
+      }
       if (pkg.toLowerCase() !== 'blender') {
         return { lines: [line(`E: Unable to locate package ${pkg}`, 'error')], success: false };
       }
@@ -207,6 +351,16 @@ export function runPackageManagerCommand(
     }
 
     if (sub === 'remove' || sub === 'purge') {
+      if (isOpencodePackageName(pkg)) {
+        const didRemove = removeOpencodeFromVfs(machine, home);
+        if (!didRemove) {
+          return { lines: [line("Package 'opencode' is not installed, so not removed", 'muted')], success: true };
+        }
+        return {
+          lines: [line('Removing opencode (0.15.2-1) ...', 'default'), line('opencode removed.', 'success')],
+          success: true,
+        };
+      }
       if (pkg?.toLowerCase() === 'blender') {
         const didRemove = removeBlenderFromVfs(machine);
         if (!didRemove) {
@@ -225,8 +379,20 @@ export function runPackageManagerCommand(
   }
 
   if (cmd === 'brew') {
-    if (sub === 'install' && (pkg === 'blender' || pkg === '--cask')) {
+    if (sub === 'install') {
       const target = pkg === '--cask' ? cleanArgs[2] : pkg;
+      if (isOpencodePackageName(target)) {
+        installOpencodeToVfs(machine, 'brew', home, user, group);
+        return {
+          lines: [
+            line('==> Downloading https://github.com/anomalyco/opencode/releases/download/v0.15.2/opencode-linux-x64.tar.gz', 'muted'),
+            line('######################################################################## 100.0%', 'default'),
+            line('==> Pouring opencode--0.15.2.tar.gz', 'default'),
+            line('🍺  opencode was successfully installed! Run "opencode" to launch.', 'success', true),
+          ],
+          success: true,
+        };
+      }
       if (target !== 'blender') {
         return { lines: [line(`Error: No available formula with the name "${target || ''}"`, 'error')], success: false };
       }
@@ -241,20 +407,68 @@ export function runPackageManagerCommand(
         success: true,
       };
     }
-    if (sub === 'uninstall' && pkg === 'blender') {
-      removeBlenderFromVfs(machine);
-      return { lines: [line('==> Uninstalling Cask blender', 'success')], success: true };
+    if (sub === 'uninstall') {
+      if (isOpencodePackageName(pkg)) {
+        removeOpencodeFromVfs(machine, home);
+        return { lines: [line('==> Uninstalling opencode', 'success')], success: true };
+      }
+      if (pkg === 'blender') {
+        removeBlenderFromVfs(machine);
+        return { lines: [line('==> Uninstalling Cask blender', 'success')], success: true };
+      }
     }
     if (sub === 'list') {
+      const list: TerminalLine[] = [];
+      if (isBlenderInstalled(machine)) list.push(line('blender 4.3.2', 'default'));
+      if (isOpencodeInstalled(machine, home)) list.push(line('opencode 0.15.2', 'default'));
+      return { lines: list, success: true };
+    }
+    return { lines: [line('Usage: brew [install opencode | install blender | uninstall <pkg> | list]', 'muted')], success: true };
+  }
+
+  if (cmd === 'npm' || cmd === 'bun' || cmd === 'pnpm') {
+    if (sub === 'install' || sub === 'i' || sub === 'add') {
+      if (isOpencodePackageName(pkg)) {
+        installOpencodeToVfs(machine, cmd, home, user, group);
+        return {
+          lines: [
+            line(`added 1 package in 1.2s (${cmd})`, 'default'),
+            line(`${home ? '' : ''}opencode@0.15.2 -> /usr/local/bin/opencode`, 'muted'),
+            line('Installed OpenCode 0.15.2. Run "opencode" to launch.', 'success', true),
+          ],
+          success: true,
+        };
+      }
+      return { lines: [line(`${cmd} ERR! 404 Not Found - ${pkg || 'missing package name'}`, 'error')], success: false };
+    }
+    if (sub === 'uninstall' || sub === 'remove' || sub === 'rm') {
+      if (isOpencodePackageName(pkg)) {
+        removeOpencodeFromVfs(machine, home);
+        return { lines: [line('removed 1 package in 0.2s', 'success')], success: true };
+      }
+    }
+    if (sub === 'list' || sub === 'ls') {
       return {
-        lines: isBlenderInstalled(machine) ? [line('blender 4.3.2', 'default')] : [],
+        lines: isOpencodeInstalled(machine, home)
+          ? [line('/usr/local/lib', 'muted'), line('└── opencode-ai@0.15.2', 'default')]
+          : [line('/usr/local/lib (empty)', 'muted')],
         success: true,
       };
     }
-    return { lines: [line('Usage: brew [install blender | uninstall blender | list]', 'muted')], success: true };
+    return { lines: [line(`Usage: ${cmd} install -g opencode-ai`, 'muted')], success: true };
   }
 
   if (cmd === 'snap') {
+    if (sub === 'install' && isOpencodePackageName(pkg)) {
+      installOpencodeToVfs(machine, 'snap', home, user, group);
+      return {
+        lines: [
+          line('Download snap "opencode" (152) from channel "latest/stable"  100%', 'muted'),
+          line('opencode 0.15.2 installed', 'success', true),
+        ],
+        success: true,
+      };
+    }
     if (sub === 'install' && pkg === 'blender') {
       installBlenderToVfs(machine, 'snap');
       return {
@@ -265,23 +479,41 @@ export function runPackageManagerCommand(
         success: true,
       };
     }
+    if (sub === 'remove' && isOpencodePackageName(pkg)) {
+      removeOpencodeFromVfs(machine, home);
+      return { lines: [line('opencode removed', 'success')], success: true };
+    }
     if (sub === 'remove' && pkg === 'blender') {
       removeBlenderFromVfs(machine);
       return { lines: [line('blender removed', 'success')], success: true };
     }
     if (sub === 'list') {
+      const snaps: TerminalLine[] = [];
+      if (isBlenderInstalled(machine)) snaps.push(line('blender   4.3.2    5421  latest/stable  blenderfoundation✓', 'default'));
+      if (isOpencodeInstalled(machine, home)) snaps.push(line('opencode  0.15.2   152   latest/stable  opencode-ai', 'default'));
       return {
-        lines: isBlenderInstalled(machine)
-          ? [line('Name     Version  Rev   Tracking       Publisher', 'muted'), line('blender  4.3.2    5421  latest/stable  blenderfoundation✓', 'default')]
-          : [line('No snaps are installed yet. Try: snap install blender --classic', 'muted')],
+        lines: snaps.length > 0
+          ? [line('Name      Version  Rev   Tracking       Publisher', 'muted'), ...snaps]
+          : [line('No snaps are installed yet. Try: snap install opencode', 'muted')],
         success: true,
       };
     }
-    return { lines: [line('Usage: snap [install blender --classic | remove blender | list]', 'muted')], success: true };
+    return { lines: [line('Usage: snap [install opencode | install blender --classic | remove <pkg> | list]', 'muted')], success: true };
   }
 
   if (cmd === 'flatpak' || cmd === 'dnf' || cmd === 'pacman' || cmd === 'pkg') {
     const joined = cleanArgs.join(' ').toLowerCase();
+    if (joined.includes('opencode') || joined.includes('open-code')) {
+      installOpencodeToVfs(machine, cmd, home, user, group);
+      return {
+        lines: [
+          line(`Resolving opencode (0.15.2) via ${cmd}...`, 'muted'),
+          line('Downloading opencode-0.15.2... 100%', 'default'),
+          line('OpenCode 0.15.2 installed to /usr/bin/opencode. Run "opencode" to launch.', 'success', true),
+        ],
+        success: true,
+      };
+    }
     if (joined.includes('blender')) {
       installBlenderToVfs(machine, cmd);
       return {
@@ -293,10 +525,81 @@ export function runPackageManagerCommand(
         success: true,
       };
     }
-    return { lines: [line(`Usage: ${cmd} install blender`, 'muted')], success: true };
+    return { lines: [line(`Usage: ${cmd} install <opencode|blender>`, 'muted')], success: true };
   }
 
   return { lines: [line(`${cmd}: unsupported operation`, 'error')], success: false };
+}
+
+export function runOpencodeCli(
+  args: string[],
+  machine: HostMachine,
+  cwd: string,
+  home: string
+): { lines: TerminalLine[]; success: boolean; openTui?: boolean } {
+  if (!isOpencodeInstalled(machine, home)) {
+    return {
+      lines: [
+        line("Command 'opencode' not found, but can be installed with:", 'error'),
+        line('  curl -fsSL https://opencode.ai/install | bash', 'accent'),
+        line('  npm install -g opencode-ai', 'accent'),
+        line('  brew install opencode', 'muted'),
+        line('  sudo apt install opencode', 'muted'),
+      ],
+      success: false,
+    };
+  }
+
+  if (args.includes('--version') || args.includes('-v')) {
+    return {
+      lines: [line('opencode 0.15.2', 'default', true)],
+      success: true,
+    };
+  }
+
+  if (args.includes('--help') || args.includes('-h')) {
+    return {
+      lines: [
+        line('opencode 0.15.2 — terminal workspace coding CLI', 'accent', true),
+        line('Usage: opencode [path] [options]', 'default'),
+        line('  run <message>       Inspect workspace and run a single command', 'muted'),
+        line('  models              List configured local profiles', 'muted'),
+        line('  -v, --version       Print version and exit', 'muted'),
+        line('  -h, --help          Show this help message', 'muted'),
+      ],
+      success: true,
+    };
+  }
+
+  if (args[0] === 'models') {
+    return {
+      lines: [
+        line('local/workspace-inspector (default)', 'success'),
+        line('config: ~/.config/opencode/opencode.json', 'muted'),
+      ],
+      success: true,
+    };
+  }
+
+  if (args[0] === 'run') {
+    const promptText = args.slice(1).join(' ').trim();
+    const cwdNode = resolveNode(machine.root, cwd, true);
+    const entries = cwdNode && cwdNode.type === 'dir' ? Object.keys(cwdNode.children).sort() : [];
+    return {
+      lines: [
+        line(`> ${promptText || '(no prompt)'}`, 'accent'),
+        line(`Workspace: ${cwd} (${entries.length} items: ${entries.slice(0, 8).join(', ') || 'empty'})`, 'muted'),
+        line('Tip: run "opencode" without arguments to open the interactive TUI (/init, /files, /read).', 'default'),
+      ],
+      success: true,
+    };
+  }
+
+  return {
+    lines: [line('Launching opencode 0.15.2 interactive TUI...', 'success')],
+    success: true,
+    openTui: true,
+  };
 }
 
 export function runBlenderCli(
