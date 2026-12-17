@@ -77,23 +77,27 @@ export function buildPromptSegments(tab: TerminalTab, machines: Record<string, H
   const home = userObj?.home || `/home/${frame.user}`;
   const displayCwd = formatDisplayPath(frame.cwd, home);
   const isRemote = tab.stack.length > 1;
+  const promptChar = frame.user === 'root' ? ' # ' : ' % ';
 
   return [
     { text: frame.user, tone: isRemote ? 'warning' : 'prompt-user', bold: true },
     { text: '@', tone: 'muted' },
     { text: machine?.hostname || frame.machineId, tone: isRemote ? 'accent' : 'prompt-host', bold: true },
-    { text: ':', tone: 'muted' },
+    { text: ' ', tone: 'default' },
     { text: displayCwd, tone: 'prompt-path', bold: true },
-    { text: '$ ', tone: 'default' },
+    { text: promptChar, tone: 'muted', bold: true },
   ];
 }
 
-function tokenizeArgs(input: string): Array<{ value: string; quoted: boolean }> {
-  const tokens: Array<{ value: string; quoted: boolean }> = [];
+function tokenizeArgs(
+  input: string
+): Array<{ value: string; quoted: boolean; quoteChar: '"' | "'" | null }> {
+  const tokens: Array<{ value: string; quoted: boolean; quoteChar: '"' | "'" | null }> = [];
   let current = '';
   let quote: '"' | "'" | null = null;
   let hasToken = false;
   let wasQuoted = false;
+  let firstQuote: '"' | "'" | null = null;
 
   for (let i = 0; i < input.length; i++) {
     const ch = input[i];
@@ -109,26 +113,31 @@ function tokenizeArgs(input: string): Array<{ value: string; quoted: boolean }> 
     } else {
       if (ch === '"' || ch === "'") {
         quote = ch;
+        if (!firstQuote) firstQuote = ch;
         hasToken = true;
         wasQuoted = true;
       } else if (/\s/.test(ch)) {
         if (hasToken) {
-          tokens.push({ value: current, quoted: wasQuoted });
+          tokens.push({ value: current, quoted: wasQuoted, quoteChar: firstQuote });
           current = '';
           hasToken = false;
           wasQuoted = false;
+          firstQuote = null;
         }
       } else if (ch === '\\' && i + 1 < input.length) {
         current += input[++i];
         hasToken = true;
         wasQuoted = true;
+      } else if (ch === '#' && !hasToken) {
+        // Unquoted `#` at start of word begins a shell comment for rest of line
+        break;
       } else {
         current += ch;
         hasToken = true;
       }
     }
   }
-  if (hasToken) tokens.push({ value: current, quoted: wasQuoted });
+  if (hasToken) tokens.push({ value: current, quoted: wasQuoted, quoteChar: firstQuote });
   return tokens;
 }
 
@@ -297,6 +306,15 @@ function ensureCustomMachineUser(machine: HostMachine, username: string) {
 
   writeFileAtPath(
     machine,
+    `${home}/.zshrc`,
+    'export SHELL="/bin/zsh"\nexport PATH="/usr/local/bin:/usr/bin:/bin"\nsetopt AUTO_CD\nalias ll="ls -al"\nalias la="ls -A"\nalias l="ls -lh"\n',
+    username,
+    group,
+    false,
+    '0644'
+  );
+  writeFileAtPath(
+    machine,
     `${home}/.bashrc`,
     'export PATH="/usr/local/bin:/usr/bin:/bin"\nalias ll="ls -al"\n',
     username,
@@ -307,7 +325,7 @@ function ensureCustomMachineUser(machine: HostMachine, username: string) {
   writeFileAtPath(
     machine,
     `/etc/passwd`,
-    `${username}:x:1000:1000:${username}:${home}:/bin/bash\n`,
+    `${username}:x:1000:1000:${username}:${home}:/bin/zsh\n`,
     'root',
     'root',
     true,
@@ -493,12 +511,23 @@ function completeSshConnection(
     cwd: userObj.home,
     env: {
       USER: targetUser,
+      LOGNAME: targetUser,
       HOME: userObj.home,
       HOSTNAME: targetMachine.hostname,
       PATH: '/usr/local/bin:/usr/bin:/bin',
-      SHELL: '/bin/relaysh',
+      SHELL: '/bin/zsh',
+      ZSH_VERSION: '5.9',
+      HISTFILE: `${userObj.home}/.zsh_history`,
       TERM: 'xterm-256color',
       PWD: userObj.home,
+    },
+    aliases: {
+      ll: 'ls -al',
+      la: 'ls -A',
+      l: 'ls -lh',
+      'ls-al': 'ls -al',
+      '..': 'cd ..',
+      '...': 'cd ../..',
     },
     inUpperShell: userObj.shellBehavior === 'uppershell',
   };
@@ -663,8 +692,13 @@ export function handlePendingInteraction(
   return { machines, tab };
 }
 
-function expandEnvVars(str: string, env: Record<string, string>): string {
+function expandEnvVars(str: string, env: Record<string, string>, lastExitCode = 0): string {
   return str
+    .replace(/\$\?/g, String(lastExitCode))
+    .replace(/\$0\b/g, env.SHELL || '/bin/zsh')
+    .replace(/\$\$/g, '1042')
+    .replace(/\$RANDOM\b/g, () => String(Math.floor(Math.random() * 32768)))
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}/g, (_, name, fallback) => env[name] || fallback)
     .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => env[name] ?? '')
     .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, name) => env[name] ?? '');
 }
@@ -740,6 +774,21 @@ export function executeShellInput(
     tab.history.push(trimmed);
   }
 
+  const activeFrameForHist = getActiveFrame(tab);
+  const histMachine = machines[activeFrameForHist.machineId];
+  const histUser = histMachine?.users[activeFrameForHist.user];
+  if (histMachine && histUser && !trimmed.startsWith(' ')) {
+    writeFileAtPath(
+      histMachine,
+      `${histUser.home}/.zsh_history`,
+      trimmed + '\n',
+      activeFrameForHist.user,
+      histUser.group || 'staff',
+      true,
+      '0600'
+    );
+  }
+
   const frame = getActiveFrame(tab);
   if (frame.inUpperShell) {
     if (trimmed === '$0') {
@@ -777,12 +826,54 @@ function expandCommandSubstitutions(
   });
 }
 
+function splitLogicalOperators(segment: string): Array<{ op: 'start' | '&&' | '||'; cmd: string }> {
+  const result: Array<{ op: 'start' | '&&' | '||'; cmd: string }> = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let nextOp: 'start' | '&&' | '||' = 'start';
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < segment.length) {
+        current += ch + segment[++i];
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+    } else {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        current += ch;
+      } else if (segment.slice(i, i + 2) === '&&') {
+        result.push({ op: nextOp, cmd: current.trim() });
+        current = '';
+        nextOp = '&&';
+        i++;
+      } else if (segment.slice(i, i + 2) === '||') {
+        result.push({ op: nextOp, cmd: current.trim() });
+        current = '';
+        nextOp = '||';
+        i++;
+      } else {
+        current += ch;
+      }
+    }
+  }
+  result.push({ op: nextOp, cmd: current.trim() });
+  return result.filter((item) => item.cmd.length > 0);
+}
+
 function runShellStatement(
   rawStatement: string,
   machines: Record<string, HostMachine>,
   tab: TerminalTab
 ): { tab: TerminalTab; shouldResetWorld?: boolean } {
-  const withoutBg = rawStatement.replace(/\s+&\s*$/, '').trim();
+  const strippedComment = rawStatement.trim();
+  if (!strippedComment || strippedComment.startsWith('#')) {
+    return { tab };
+  }
+  const withoutBg = strippedComment.replace(/\s+&\s*$/, '').trim();
   const statement = expandCommandSubstitutions(withoutBg, machines, tab);
   // Support `for VAR in ITEMS; do BODY; done` (optionally piped e.g. `| nc localhost 30002`)
   const forMatch = statement.match(
@@ -825,16 +916,18 @@ function runShellStatement(
 
   const semiSegments = splitUnquoted(statement, ';');
   for (const seg of semiSegments) {
-    const andSegments = splitUnquoted(seg.trim(), '&&');
-    for (const cmdPart of andSegments) {
-      const cleanCmd = cmdPart.trim();
-      if (!cleanCmd) continue;
-      const result = executePipeline(cleanCmd, machines, tab, false, null);
-      tab = result.tab;
+    const chain = splitLogicalOperators(seg.trim());
+    let prevSuccess = true;
+    for (const node of chain) {
+      if (node.op === '&&' && !prevSuccess) continue;
+      if (node.op === '||' && prevSuccess) continue;
+      const result = executePipeline(node.cmd, machines, tab, false, null);
+      tab = { ...result.tab, lastExitCode: result.success ? 0 : 1 };
+      prevSuccess = result.success;
       if (result.shouldResetWorld) {
         return { tab, shouldResetWorld: true };
       }
-      if (!result.success || tab.pendingInteraction || tab.editor) {
+      if (tab.pendingInteraction || tab.editor) {
         break;
       }
     }
@@ -865,7 +958,10 @@ function executePipeline(
     let appendMode = false;
     let suppressStderr = false;
 
-    // Strip `2>/dev/null` or `&>/dev/null`
+    // Strip `2>&1`, `2>/dev/null`, `&>/dev/null`
+    if (/\s+2>&1\b/.test(stageStr)) {
+      stageStr = stageStr.replace(/\s+2>&1\b/g, '').trim();
+    }
     if (/\s+2>\s*\/dev\/null\b/.test(stageStr)) {
       suppressStderr = true;
       stageStr = stageStr.replace(/\s+2>\s*\/dev\/null\b/g, '').trim();
@@ -874,6 +970,20 @@ function executePipeline(
       suppressStderr = true;
       redirectPath = '/dev/null';
       stageStr = stageStr.replace(/\s+&>\s*\/dev\/null\b/g, '').trim();
+    }
+
+    // Handle here-string `<<< ...`
+    const hereParts = splitUnquoted(stageStr, '<<<');
+    if (hereParts.length === 2) {
+      stageStr = hereParts[0].trim();
+      const hereTokens = tokenizeArgs(hereParts[1].trim());
+      const frame = getActiveFrame(tab);
+      const val = hereTokens
+        .map((t) =>
+          t.quoteChar === "'" ? t.value : expandEnvVars(t.value, frame.env, tab.lastExitCode ?? 0)
+        )
+        .join(' ');
+      stdinText = val;
     }
 
     if (isLast && !redirectPath) {
@@ -892,7 +1002,26 @@ function executePipeline(
       }
     }
 
-    const rawTokens = tokenizeArgs(stageStr);
+    // Handle input redirection `< file` (when no `<<<` was matched)
+    const inputRedirParts = splitUnquoted(stageStr, '<');
+    if (inputRedirParts.length === 2) {
+      stageStr = inputRedirParts[0].trim();
+      const inFileToken = tokenizeArgs(inputRedirParts[1].trim())[0]?.value;
+      if (inFileToken) {
+        const frame = getActiveFrame(tab);
+        const curMachine = machines[frame.machineId];
+        const home = curMachine.users[frame.user]?.home || `/home/${frame.user}`;
+        const absIn = normalizePath(inFileToken, frame.cwd, home);
+        const inNode = resolveNode(curMachine.root, absIn, true);
+        if (!inNode || inNode.type !== 'file') {
+          if (!collectOnly) tab.lines.push(textLine(`zsh: no such file or directory: ${inFileToken}`, 'error'));
+          return { tab, success: false, collected: [] };
+        }
+        stdinText = inNode.content;
+      }
+    }
+
+    let rawTokens = tokenizeArgs(stageStr);
     if (rawTokens.length === 0) continue;
 
     const frame = getActiveFrame(tab);
@@ -900,9 +1029,52 @@ function executePipeline(
     const currentUser = currentMachine.users[frame.user];
     const home = currentUser?.home || `/home/${frame.user}`;
 
+    // Handle inline shell variable assignment(s) e.g. FOO=bar or FOO=bar cmd
+    const tempEnv: Record<string, string> = {};
+    while (
+      rawTokens.length > 0 &&
+      !rawTokens[0].quoted &&
+      /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[0].value)
+    ) {
+      const eq = rawTokens[0].value.indexOf('=');
+      const key = rawTokens[0].value.slice(0, eq);
+      const valRaw = rawTokens[0].value.slice(eq + 1);
+      tempEnv[key] = expandEnvVars(valRaw, { ...frame.env, ...tempEnv }, tab.lastExitCode ?? 0);
+      rawTokens = rawTokens.slice(1);
+    }
+
+    if (rawTokens.length === 0 && Object.keys(tempEnv).length > 0) {
+      const nextStack = [...tab.stack];
+      nextStack[nextStack.length - 1] = {
+        ...frame,
+        env: { ...frame.env, ...tempEnv },
+      };
+      tab = { ...tab, stack: nextStack };
+      success = true;
+      lastLines = [];
+      continue;
+    }
+
+    // Zsh alias expansion for unquoted first command word (skip if `\cmd` or `command ...`)
+    const frameAliases = frame.aliases || {};
+    if (
+      rawTokens.length > 0 &&
+      !rawTokens[0].quoted &&
+      frameAliases[rawTokens[0].value] &&
+      rawTokens[0].value !== 'alias' &&
+      rawTokens[0].value !== 'unalias'
+    ) {
+      const aliasTokens = tokenizeArgs(frameAliases[rawTokens[0].value]);
+      rawTokens = [...aliasTokens, ...rawTokens.slice(1)];
+    }
+
+    const activeEnv = Object.keys(tempEnv).length > 0 ? { ...frame.env, ...tempEnv } : frame.env;
     const expandedTokens: string[] = [];
     for (const tok of rawTokens) {
-      const envExpanded = expandEnvVars(tok.value, frame.env);
+      const envExpanded =
+        tok.quoteChar === "'"
+          ? tok.value
+          : expandEnvVars(tok.value, activeEnv, tab.lastExitCode ?? 0);
       if (tok.quoted) {
         expandedTokens.push(envExpanded);
       } else {
@@ -916,9 +1088,25 @@ function executePipeline(
     const cmd = expandedTokens[0];
     const args = expandedTokens.slice(1);
 
+    const execTab =
+      Object.keys(tempEnv).length > 0
+        ? {
+            ...tab,
+            stack: [...tab.stack.slice(0, -1), { ...frame, env: activeEnv }],
+          }
+        : tab;
+
     const isOutputCaptured = !isLast || Boolean(redirectPath) || collectOnly;
-    const outcome = runSingleCommand(cmd, args, stdinText, machines, tab, isOutputCaptured);
-    tab = outcome.tab;
+    const outcome = runSingleCommand(cmd, args, stdinText, machines, execTab, isOutputCaptured);
+    tab =
+      Object.keys(tempEnv).length > 0
+        ? {
+            ...outcome.tab,
+            stack: outcome.tab.stack.map((f, idx) =>
+              idx === outcome.tab.stack.length - 1 ? { ...f, env: frame.env } : f
+            ),
+          }
+        : outcome.tab;
     success = outcome.success;
 
     if (outcome.shouldResetWorld) {
@@ -955,7 +1143,7 @@ function executePipeline(
         appendMode
       );
       if (err) {
-        if (!collectOnly) tab.lines.push(textLine(`relaysh: ${err}`, 'error'));
+        if (!collectOnly) tab.lines.push(textLine(`zsh: ${err}`, 'error'));
         return { tab, success: false, collected: [] };
       }
       lastLines = [];
@@ -1834,7 +2022,10 @@ function runSingleCommand(
     return ok([textLine(`<!doctype html><html><body>200 OK (${url})</body></html>`, 'default')]);
   }
 
-  if (cmd === 'bash' || cmd === 'sh') {
+  if (cmd === 'zsh' || cmd === 'bash' || cmd === 'sh') {
+    if (cmd === 'zsh' && (args[0] === '--version' || args[0] === '-v')) {
+      return ok([textLine(`zsh ${frame.env.ZSH_VERSION || '5.9'} (${machine.arch}-relayos)`)]);
+    }
     if (args[0] === '-c' && args[1]) {
       const res = runShellStatement(args[1], machines, tab);
       return { tab: res.tab, output: [], success: true, shouldResetWorld: res.shouldResetWorld };
@@ -1870,7 +2061,14 @@ function runSingleCommand(
         }
         return { tab: curTab, output: [], success: true };
       }
-      return ok([textLine('Interactive subshell active (RelayShell POSIX mode).', 'muted')]);
+      return ok([
+        textLine(
+          cmd === 'zsh'
+            ? `zsh ${frame.env.ZSH_VERSION || '5.9'} interactive session active.`
+            : 'Interactive subshell active (POSIX mode).',
+          'muted'
+        ),
+      ]);
     }
     const scriptPath = normalizePath(args[0], frame.cwd, home);
     const scriptNode = resolveNode(machine.root, scriptPath, true);
@@ -2734,24 +2932,475 @@ function runSingleCommand(
     return { tab: { ...tab, editor }, output: [], success: true };
   }
 
+  if (cmd === 'alias') {
+    const curAliases = { ...(frame.aliases || {}) };
+    if (args.length === 0) {
+      return ok(
+        Object.entries(curAliases)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => textLine(`${k}='${v}'`))
+      );
+    }
+    const out: TerminalLine[] = [];
+    let updated = false;
+    for (const a of args) {
+      const eq = a.indexOf('=');
+      if (eq > 0) {
+        curAliases[a.slice(0, eq)] = a.slice(eq + 1);
+        updated = true;
+      } else if (curAliases[a]) {
+        out.push(textLine(`${a}='${curAliases[a]}'`));
+      } else {
+        return fail(`alias: ${a} not found`);
+      }
+    }
+    if (updated) {
+      const nextStack = [...tab.stack];
+      nextStack[nextStack.length - 1] = { ...frame, aliases: curAliases };
+      return { tab: { ...tab, stack: nextStack }, output: out, success: true };
+    }
+    return ok(out);
+  }
+
+  if (cmd === 'unalias') {
+    if (args.length === 0) return fail('unalias: not enough arguments');
+    const curAliases = { ...(frame.aliases || {}) };
+    if (args.includes('-a')) {
+      const nextStack = [...tab.stack];
+      nextStack[nextStack.length - 1] = { ...frame, aliases: {} };
+      return { tab: { ...tab, stack: nextStack }, output: [], success: true };
+    }
+    for (const name of args) {
+      if (!(name in curAliases)) return fail(`unalias: no such hash table element: ${name}`);
+      delete curAliases[name];
+    }
+    const nextStack = [...tab.stack];
+    nextStack[nextStack.length - 1] = { ...frame, aliases: curAliases };
+    return { tab: { ...tab, stack: nextStack }, output: [], success: true };
+  }
+
+  if (cmd === 'source' || cmd === '.') {
+    if (args.length === 0) return fail(`${cmd}: not enough arguments`);
+    const abs = normalizePath(args[0], frame.cwd, home);
+    const node = resolveNode(machine.root, abs, true);
+    if (!node || node.type !== 'file') {
+      return fail(`${cmd}: no such file or directory: ${args[0]}`);
+    }
+    let curTab = tab;
+    for (const rawLine of node.content.split('\n')) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const res = runShellStatement(line, machines, curTab);
+      curTab = res.tab;
+    }
+    return { tab: curTab, output: [], success: true };
+  }
+
+  if (cmd === 'setopt' || cmd === 'unsetopt') {
+    return ok([]);
+  }
+
+  if (cmd === 'unset') {
+    const nextEnv = { ...frame.env };
+    for (const k of args) delete nextEnv[k];
+    const nextStack = [...tab.stack];
+    nextStack[nextStack.length - 1] = { ...frame, env: nextEnv };
+    return { tab: { ...tab, stack: nextStack }, output: [], success: true };
+  }
+
+  if (cmd === 'type' || cmd === 'whence' || cmd === 'command') {
+    if (cmd === 'command' && args[0] !== '-v' && args[0] !== '-V') {
+      if (args.length === 0) return ok([]);
+      return runSingleCommand(args[0], args.slice(1), stdin, machines, tab, isOutputCaptured);
+    }
+    const targets = args.filter((a) => !a.startsWith('-'));
+    if (targets.length === 0) return fail(`${cmd}: missing argument`);
+    const builtins = new Set([
+      'cd', 'pwd', 'echo', 'printf', 'export', 'unset', 'alias', 'unalias',
+      'source', '.', 'setopt', 'unsetopt', 'type', 'whence', 'command',
+      'history', 'fc', 'exit', 'logout', 'true', 'false', ':', 'test', '[',
+    ]);
+    const out: TerminalLine[] = [];
+    let allFound = true;
+    const isShort = cmd === 'command';
+    for (const t of targets) {
+      if (frame.aliases?.[t]) {
+        out.push(textLine(isShort ? `alias ${t}='${frame.aliases[t]}'` : `${t} is an alias for ${frame.aliases[t]}`));
+      } else if (builtins.has(t)) {
+        out.push(textLine(isShort ? t : `${t} is a shell builtin`));
+      } else if (t === 'blender' && isBlenderInstalled(machine)) {
+        out.push(textLine(isShort ? '/usr/bin/blender' : `${t} is /usr/bin/blender`));
+      } else if ((t === 'opencode' || t === 'open-code') && isOpencodeInstalled(machine, home)) {
+        out.push(textLine(isShort ? '/usr/local/bin/opencode' : `${t} is /usr/local/bin/opencode`));
+      } else if (ALL_COMMANDS.includes(t)) {
+        out.push(textLine(isShort ? `/usr/bin/${t}` : `${t} is /usr/bin/${t}`));
+      } else {
+        allFound = false;
+        out.push(textLine(`${t} not found`, 'error'));
+      }
+    }
+    return { tab, output: out, success: allFound };
+  }
+
+  if (cmd === 'true' || cmd === ':') return ok([]);
+  if (cmd === 'false') return { tab, output: [], success: false };
+
+  if (cmd === 'test' || cmd === '[') {
+    const clean = cmd === '[' && args[args.length - 1] === ']' ? args.slice(0, -1) : args;
+    if (clean.length === 0) return { tab, output: [], success: false };
+    let negate = false;
+    const expr = clean[0] === '!' ? ((negate = true), clean.slice(1)) : clean;
+    let res = false;
+    if (expr.length === 1) {
+      res = expr[0].length > 0;
+    } else if (expr.length === 2) {
+      const [op, val] = expr;
+      if (op === '-z') res = val.length === 0;
+      else if (op === '-n') res = val.length > 0;
+      else {
+        const node = resolveNode(machine.root, normalizePath(val, frame.cwd, home), true);
+        if (op === '-e') res = Boolean(node);
+        else if (op === '-f') res = node?.type === 'file';
+        else if (op === '-d') res = node?.type === 'dir';
+        else if (op === '-s') res = Boolean(node && getNodeByteSize(node) > 0);
+        else if (op === '-x') res = Boolean(node && isExecutable(node));
+        else if (op === '-r') res = Boolean(node);
+      }
+    } else if (expr.length === 3) {
+      const [lhs, op, rhs] = expr;
+      if (op === '=' || op === '==') res = lhs === rhs;
+      else if (op === '!=') res = lhs !== rhs;
+      else if (op === '-eq') res = Number(lhs) === Number(rhs);
+      else if (op === '-ne') res = Number(lhs) !== Number(rhs);
+      else if (op === '-lt') res = Number(lhs) < Number(rhs);
+      else if (op === '-le') res = Number(lhs) <= Number(rhs);
+      else if (op === '-gt') res = Number(lhs) > Number(rhs);
+      else if (op === '-ge') res = Number(lhs) >= Number(rhs);
+    }
+    const finalOk = negate ? !res : res;
+    return { tab, output: [], success: finalOk };
+  }
+
+  if (cmd === 'printf') {
+    if (args.length === 0) return fail('printf: not enough arguments');
+    const fmt = args[0]
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t')
+      .replace(/\\r/g, '\r');
+    let argIdx = 1;
+    const formatted = fmt.replace(/%([sd])/g, (_, spec) => {
+      const val = args[argIdx++] ?? '';
+      return spec === 'd' ? String(parseInt(val, 10) || 0) : val;
+    });
+    const outLines = formatted.endsWith('\n')
+      ? formatted.slice(0, -1).split('\n')
+      : formatted.split('\n');
+    return ok(outLines.map((l) => textLine(l)));
+  }
+
+  if (cmd === 'date') {
+    const now = new Date();
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const fmtArg = args.find((a) => a.startsWith('+'));
+    if (fmtArg) {
+      const out = fmtArg
+        .slice(1)
+        .replace(/%Y/g, String(now.getFullYear()))
+        .replace(/%m/g, pad2(now.getMonth() + 1))
+        .replace(/%d/g, pad2(now.getDate()))
+        .replace(/%H/g, pad2(now.getHours()))
+        .replace(/%M/g, pad2(now.getMinutes()))
+        .replace(/%S/g, pad2(now.getSeconds()))
+        .replace(/%F/g, `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`)
+        .replace(/%T/g, `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`)
+        .replace(/%s/g, String(Math.floor(now.getTime() / 1000)));
+      return ok([textLine(out)]);
+    }
+    return ok([textLine(now.toString())]);
+  }
+
+  if (cmd === 'cal') {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    const monthName = now.toLocaleString('en-US', { month: 'long' });
+    const header = `${monthName} ${y}`;
+    const padHeader = ' '.repeat(Math.max(0, Math.floor((20 - header.length) / 2))) + header;
+    const firstDay = new Date(y, m, 1).getDay();
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const rows: string[] = [padHeader, 'Su Mo Tu We Th Fr Sa'];
+    let cur = '   '.repeat(firstDay);
+    for (let d = 1; d <= daysInMonth; d++) {
+      cur += String(d).padStart(2, ' ') + ' ';
+      if ((firstDay + d) % 7 === 0 || d === daysInMonth) {
+        rows.push(cur.trimEnd());
+        cur = '';
+      }
+    }
+    return ok(rows.map((r) => textLine(r)));
+  }
+
+  if (cmd === 'sleep') {
+    return ok([]);
+  }
+
+  if (cmd === 'tee') {
+    const append = args.includes('-a');
+    const files = args.filter((a) => !a.startsWith('-'));
+    const text = stdin ?? '';
+    for (const f of files) {
+      const abs = normalizePath(f, frame.cwd, home);
+      const err = writeFileAtPath(
+        machine,
+        abs,
+        text.endsWith('\n') || text === '' ? text : text + '\n',
+        frame.user,
+        group,
+        append,
+        '0644'
+      );
+      if (err) return fail(`tee: ${f}: ${err}`);
+    }
+    return ok(text === '' ? [] : text.split('\n').map((l) => textLine(l)));
+  }
+
+  if (cmd === 'basename' || cmd === 'dirname' || cmd === 'realpath' || cmd === 'readlink') {
+    const target = args.find((a) => !a.startsWith('-'));
+    if (!target) return fail(`${cmd}: missing operand`);
+    if (cmd === 'basename') {
+      const suffix = args[1];
+      const base = target.replace(/\/+$/, '').split('/').pop() || '/';
+      const stripped = suffix && base.endsWith(suffix) ? base.slice(0, -suffix.length) : base;
+      return ok([textLine(stripped)]);
+    }
+    if (cmd === 'dirname') {
+      const cleaned = target.replace(/\/+$/, '');
+      const idx = cleaned.lastIndexOf('/');
+      return ok([textLine(idx === -1 ? '.' : idx === 0 ? '/' : cleaned.slice(0, idx))]);
+    }
+    const abs = normalizePath(target, frame.cwd, home);
+    const node = resolveNode(machine.root, abs, false);
+    if (!node) return fail(`${cmd}: ${target}: No such file or directory`);
+    if (cmd === 'readlink' && !args.includes('-f')) {
+      if (node.type !== 'symlink') return { tab, output: [], success: false };
+      return ok([textLine(node.target)]);
+    }
+    return ok([textLine(abs)]);
+  }
+
+  if (cmd === 'stat') {
+    if (args.length === 0) return fail('stat: missing operand');
+    const out: TerminalLine[] = [];
+    for (const f of args) {
+      const abs = normalizePath(f, frame.cwd, home);
+      const node = resolveNode(machine.root, abs, false);
+      if (!node) return fail(`stat: cannot stat '${f}': No such file or directory`);
+      const size = getNodeByteSize(node);
+      const kind = node.type === 'dir' ? 'directory' : node.type === 'symlink' ? 'symbolic link' : 'regular file';
+      out.push(textLine(`  File: ${f}${node.type === 'symlink' ? ` -> ${node.target}` : ''}`));
+      out.push(textLine(`  Size: ${size}          Blocks: ${Math.max(0, Math.ceil(size / 512))}          ${kind}`));
+      out.push(textLine(`Access: (${node.mode}/${node.type === 'dir' ? 'd' : '-'}...)  Uid: (${node.owner})   Gid: (${node.group})`));
+      out.push(textLine(`Modify: ${node.mtime}`));
+    }
+    return ok(out);
+  }
+
+  if (cmd === 'ps') {
+    const showAll = args.some((a) => a.includes('a') || a.includes('x') || a.includes('e'));
+    const out: TerminalLine[] = [
+      textLine(showAll ? 'USER       PID %CPU %MEM   STAT TTY      TIME COMMAND' : '  PID TTY          TIME CMD', 'muted'),
+    ];
+    if (showAll) {
+      out.push(textLine(`root         1  0.0  0.1   Ss   ?        0:01 /sbin/init`));
+      out.push(textLine(`root       218  0.0  0.2   Ss   ?        0:00 sshd: /usr/sbin/sshd -D`));
+      out.push(textLine(`${frame.user.padEnd(10, ' ')} 1042  0.1  0.3   Ss   pts/0    0:00 -zsh`));
+      if (isOpencodeInstalled(machine, home)) {
+        out.push(textLine(`${frame.user.padEnd(10, ' ')} 1108  0.0  0.2   S    pts/0    0:00 opencode`));
+      }
+      out.push(textLine(`${frame.user.padEnd(10, ' ')} 1190  0.0  0.0   R+   pts/0    0:00 ps ${args.join(' ')}`));
+    } else {
+      out.push(textLine(' 1042 pts/0    00:00:00 zsh'));
+      out.push(textLine(' 1190 pts/0    00:00:00 ps'));
+    }
+    return ok(out);
+  }
+
+  if (cmd === 'df') {
+    const human = args.includes('-h');
+    return ok([
+      textLine(
+        human
+          ? 'Filesystem      Size  Used Avail Use% Mounted on'
+          : 'Filesystem     1K-blocks    Used Available Use% Mounted on',
+        'muted'
+      ),
+      textLine(
+        human
+          ? 'relayfs          32G  1.4G   30G   5% /'
+          : 'relayfs         33554432 1468006  32086426   5% /'
+      ),
+      textLine(
+        human
+          ? 'tmpfs           4.0G   12M  4.0G   1% /tmp'
+          : 'tmpfs            4194304   12288   4182016   1% /tmp'
+      ),
+    ]);
+  }
+
+  if (cmd === 'free') {
+    const human = args.includes('-h');
+    return ok([
+      textLine('               total        used        free      shared  buff/cache   available', 'muted'),
+      textLine(
+        human
+          ? 'Mem:           8.0Gi       1.2Gi       5.4Gi       124Mi       1.4Gi       6.5Gi'
+          : 'Mem:         8388608     1258291     5662310      126976     1468006     6815744'
+      ),
+      textLine(
+        human
+          ? 'Swap:          2.0Gi          0B       2.0Gi'
+          : 'Swap:        2097152           0     2097152'
+      ),
+    ]);
+  }
+
+  if (cmd === 'rev') {
+    const files = args.filter((a) => !a.startsWith('-'));
+    const { lines, error } = readLinesFromArgsOrStdin(files, 'rev');
+    if (error || !lines) return fail(error || 'rev: missing input');
+    return ok(lines.map((l) => textLine([...l].reverse().join(''))));
+  }
+
+  if (cmd === 'sed') {
+    const quiet = args.includes('-n');
+    const inPlace = args.includes('-i');
+    const clean = args.filter((a) => a !== '-n' && a !== '-i' && a !== '-E' && a !== '-r');
+    const expr = clean[0];
+    if (!expr) return fail('usage: sed [-n] [-i] SCRIPT [FILE...]');
+    const fileArgs = clean.slice(1);
+    const { lines, error } = readLinesFromArgsOrStdin(fileArgs, 'sed');
+    if (error || !lines) return fail(error || 'sed: missing input');
+
+    let resultLines: string[] = [];
+    const subMatch = expr.match(/^s(.)(.*?)\1(.*?)\1([gi]*)$/);
+    const rangePrintMatch = expr.match(/^(\d+)(?:,(\d+))?p$/);
+    const delMatch = expr.match(/^(\d+)d$/);
+
+    if (subMatch) {
+      const [, , pat, rep, flags] = subMatch;
+      const re = new RegExp(pat, flags.includes('g') ? (flags.includes('i') ? 'gi' : 'g') : flags.includes('i') ? 'i' : '');
+      resultLines = lines.map((l) => l.replace(re, rep));
+    } else if (rangePrintMatch) {
+      const start = Math.max(1, parseInt(rangePrintMatch[1], 10));
+      const end = rangePrintMatch[2] ? parseInt(rangePrintMatch[2], 10) : start;
+      resultLines = lines.filter((_, i) => i + 1 >= start && i + 1 <= end);
+    } else if (delMatch) {
+      const target = parseInt(delMatch[1], 10);
+      resultLines = lines.filter((_, i) => i + 1 !== target);
+    } else {
+      return fail(`sed: unsupported expression '${expr}'`);
+    }
+
+    if (inPlace && fileArgs[0]) {
+      const abs = normalizePath(fileArgs[0], frame.cwd, home);
+      writeFileAtPath(machine, abs, resultLines.join('\n') + '\n', frame.user, group, false);
+      return ok([]);
+    }
+    if (quiet && !rangePrintMatch) return ok([]);
+    return ok(resultLines.map((l) => textLine(l)));
+  }
+
+  if (cmd === 'awk') {
+    let fsRegex: RegExp = /\s+/;
+    const positional: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '-F' && args[i + 1]) {
+        fsRegex = new RegExp(args[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      } else if (args[i].startsWith('-F') && args[i].length > 2) {
+        fsRegex = new RegExp(args[i].slice(2).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      } else {
+        positional.push(args[i]);
+      }
+    }
+    const prog = positional[0];
+    if (!prog) return fail('usage: awk [-F fs] PROGRAM [FILE...]');
+    const { lines, error } = readLinesFromArgsOrStdin(positional.slice(1), 'awk');
+    if (error || !lines) return fail(error || 'awk: missing input');
+
+    const printMatch = prog.match(/\{?\s*print\s*(.*?)\s*\}?$/);
+    const exprList = printMatch ? printMatch[1].trim() : '$0';
+    const out = lines.map((line, idx) => {
+      const fields = fsRegex.source === '\\s+' ? line.trim().split(/\s+/) : line.split(fsRegex);
+      if (!exprList || exprList === '$0') return textLine(line);
+      const tokens = exprList.split(',').map((t) => t.trim());
+      const rendered = tokens
+        .map((tok) => {
+          if (tok === 'NR') return String(idx + 1);
+          if (tok === 'NF') return String(fields.length);
+          if (tok === '$NF') return fields[fields.length - 1] ?? '';
+          const m = tok.match(/^\$(\d+)$/);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            return n === 0 ? line : fields[n - 1] ?? '';
+          }
+          return tok.replace(/^["']|["']$/g, '');
+        })
+        .join(' ');
+      return textLine(rendered);
+    });
+    return ok(out);
+  }
+
+  if (cmd === 'xargs') {
+    const targetCmd = args[0] || 'echo';
+    const initialArgs = args.slice(1);
+    const extraArgs = (stdin || '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (extraArgs.length === 0 && targetCmd !== 'echo') return ok([]);
+    return runSingleCommand(targetCmd, [...initialArgs, ...extraArgs], null, machines, tab, isOutputCaptured);
+  }
+
+  if (cmd === 'fc') {
+    return ok(tab.history.map((h, i) => textLine(`${String(i + 1).padStart(4, ' ')}  ${h}`, 'muted')));
+  }
+
+  if (cmd === 'open') {
+    const target = args[0];
+    if (!target) return fail('usage: open <file|dir|app>');
+    if (target === 'blender') return runSingleCommand('blender', [], stdin, machines, tab, isOutputCaptured);
+    if (target === 'opencode' || target === 'open-code') {
+      return runSingleCommand('opencode', [], stdin, machines, tab, isOutputCaptured);
+    }
+    const abs = normalizePath(target, frame.cwd, home);
+    const node = resolveNode(machine.root, abs, true);
+    if (!node) return fail(`open: ${target}: No such file or directory`);
+    if (node.type === 'dir') {
+      return runSingleCommand('ls', ['-la', target], stdin, machines, tab, isOutputCaptured);
+    }
+    return runSingleCommand('less', [target], stdin, machines, tab, isOutputCaptured);
+  }
+
   if (cmd === 'help') {
     return ok([
-      textLine('RelayShell Built-in Commands (Zero-Linux Browser Runtime)', 'accent', true),
+      textLine('zsh 5.9 Built-in & Terminal Commands (Browser Runtime)', 'accent', true),
       textLine(''),
       textLine('  SSH & Remote Access:', 'default', true),
       textLine('    ssh bandit0@bandit.labs.overthewire.org -p 2220   Connect to Bandit lab'),
       textLine('    ssh -i <key> user@localhost -p 2220               Key-based login'),
-      textLine('    ssh-keygen, ssh-copy-id, scp, exit                Keys, file copy, logout'),
+      textLine('    ssh-keygen, ssh-copy-id, scp, ping, exit          Keys, file copy, logout'),
       textLine(''),
       textLine('  Files, Inspection & Text Processing:', 'default', true),
-      textLine('    ls, ls -a, ls -l, ls -al, ls-al, cd, pwd, du      Navigate & inspect files'),
+      textLine('    ls, ll, la, cd, pwd, du, df, stat                 Navigate & inspect files'),
       textLine('    cat, file, find (-size/-user/-group), tree        Find & identify data'),
-      textLine('    grep, sort, uniq -u, strings, base64 -d, tr       Filter & decode text'),
+      textLine('    grep, sed, awk, sort, uniq, strings, base64, tr   Filter & transform text'),
       textLine('    man <cmd>, whatis <cmd>, apropos <kw>             Manual pages & search'),
       textLine(''),
-      textLine('  Permissions, Cron, Scripting & Editors:', 'default', true),
-      textLine('    chmod, crontab -l, cron, bash, sh, echo, seq, nc  Automation & loops'),
-      textLine('    more, less, vi, vim, nano                         Pagers & editors (:e, :set shell=/bin/sh)'),
+      textLine('  Zsh Shell, Scripting & Editors:', 'default', true),
+      textLine('    alias, unalias, source ~/.zshrc, type, export     Zsh environment & AUTO_CD'),
+      textLine('    chmod, crontab -l, cron, zsh, bash, sh, nc        Automation & networking'),
+      textLine('    more, less, vi, vim, nano                         Pagers & editors (Ctrl+R search)'),
       textLine(''),
       textLine('  Git Version Control:', 'default', true),
       textLine('    git clone, status, log, show, diff, branch, checkout, tag, add -f, commit, push'),
@@ -2764,7 +3413,22 @@ function runSingleCommand(
     ]);
   }
 
-  return fail(`relaysh: ${cmd}: command not found (type "help" for available commands)`);
+  // Zsh AUTO_CD: typing a valid directory name navigates into it automatically
+  if (args.length === 0 && !isOutputCaptured && !cmd.startsWith('-')) {
+    const autoAbs = cmd === '-' ? frame.env.OLDPWD || home : normalizePath(cmd, frame.cwd, home);
+    const autoNode = resolveNode(machine.root, autoAbs, true);
+    if (autoNode && autoNode.type === 'dir') {
+      const nextStack = [...tab.stack];
+      nextStack[nextStack.length - 1] = {
+        ...frame,
+        cwd: autoAbs,
+        env: { ...frame.env, OLDPWD: frame.cwd, PWD: autoAbs },
+      };
+      return { tab: { ...tab, stack: nextStack }, output: [], success: true };
+    }
+  }
+
+  return fail(`zsh: command not found: ${cmd}`);
 }
 
 export const ALL_COMMANDS = [
@@ -2775,21 +3439,41 @@ export const ALL_COMMANDS = [
   'ls',
   'ls-al',
   'll',
+  'la',
+  'l',
   'cd',
   'cat',
   'file',
   'find',
   'du',
+  'df',
+  'free',
+  'stat',
+  'ps',
   'pwd',
   'grep',
+  'sed',
+  'awk',
   'sort',
   'uniq',
   'strings',
   'base64',
   'tr',
+  'rev',
+  'tee',
+  'xargs',
+  'printf',
+  'date',
+  'cal',
+  'sleep',
+  'basename',
+  'dirname',
+  'realpath',
+  'readlink',
   'chmod',
   'crontab',
   'cron',
+  'zsh',
   'bash',
   'sh',
   'echo',
@@ -2806,6 +3490,7 @@ export const ALL_COMMANDS = [
   'wc',
   'tree',
   'mkdir',
+  'rmdir',
   'touch',
   'rm',
   'cp',
@@ -2816,15 +3501,29 @@ export const ALL_COMMANDS = [
   'id',
   'hostname',
   'uname',
+  'uptime',
   'env',
   'export',
+  'unset',
+  'alias',
+  'unalias',
+  'source',
+  'setopt',
+  'type',
+  'whence',
+  'command',
+  'true',
+  'false',
+  'test',
   'history',
+  'fc',
   'clear',
   'exit',
   'help',
   'man',
   'whatis',
   'apropos',
+  'open',
   'resetfs',
   'sudo',
   'apt',
@@ -2872,9 +3571,24 @@ export function autocompleteInput(
 
   if (parts.length <= 1 && !endsWithSpace) {
     const prefix = parts[0] || '';
-    const matches = ALL_COMMANDS.filter((c) => c.startsWith(prefix));
+    const cmdPool = Array.from(
+      new Set([...ALL_COMMANDS, ...Object.keys(frame.aliases || {})])
+    ).sort();
+    const matches = cmdPool.filter((c) => c.startsWith(prefix));
     if (matches.length === 1) return { completed: matches[0] + ' ', suggestions: [] };
-    return { completed: input, suggestions: matches };
+    if (matches.length > 1) return { completed: input, suggestions: matches };
+
+    // If no command matches, check directory names for zsh AUTO_CD completion
+    const curDirNode = resolveNode(machine.root, frame.cwd, true);
+    if (curDirNode && curDirNode.type === 'dir') {
+      const dirMatches = Object.values(curDirNode.children)
+        .filter((c) => c.type === 'dir' && c.name.startsWith(prefix))
+        .map((c) => `${c.name}/`)
+        .sort();
+      if (dirMatches.length === 1) return { completed: dirMatches[0], suggestions: [] };
+      if (dirMatches.length > 1) return { completed: input, suggestions: dirMatches };
+    }
+    return { completed: input, suggestions: [] };
   }
 
   const cmd = parts[0];

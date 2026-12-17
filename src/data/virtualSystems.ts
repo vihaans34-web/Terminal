@@ -209,6 +209,20 @@ Host atlas
                   'Dec 14 16:40'
                 ),
                 file(
+                  '.zshrc',
+                  `# ~/.zshrc — zsh 5.9 interactive configuration\nexport SHELL="/bin/zsh"\nexport PATH="/usr/local/bin:/usr/bin:/bin"\nexport EDITOR="vim"\nsetopt AUTO_CD\nalias ll="ls -al"\nalias la="ls -A"\nalias l="ls -lh"\nalias ..="cd .."\nalias ...="cd ../.."\n`,
+                  '0644',
+                  'guest',
+                  'staff'
+                ),
+                file(
+                  '.zsh_history',
+                  '',
+                  '0600',
+                  'guest',
+                  'staff'
+                ),
+                file(
                   '.bashrc',
                   `export PATH="/usr/local/bin:/usr/bin:/bin"\nexport EDITOR="vim"\nalias ll="ls -al"\nalias ls-al="ls -al"\n`,
                   '0644',
@@ -256,6 +270,8 @@ Host atlas
           [
             file('hosts', '127.0.0.1 localhost workstation\n185.206.144.84 bandit.labs.overthewire.org bandit\n', '0644', 'root', 'wheel'),
             file('hostname', 'workstation\n', '0644', 'root', 'wheel'),
+            file('passwd', 'root:x:0:0:root:/root:/bin/zsh\nguest:x:1000:1000:guest:/home/guest:/bin/zsh\n', '0644', 'root', 'wheel'),
+            file('shells', '/bin/sh\n/bin/bash\n/bin/zsh\n/usr/bin/zsh\n', '0644', 'root', 'wheel'),
             dir('cron.d', [file('cleanup_tmp', '0 * * * * root /usr/local/bin/cleanup.sh\n', '0644', 'root', 'wheel')], '0755', 'root', 'wheel'),
           ],
           '0755',

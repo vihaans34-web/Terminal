@@ -104,6 +104,7 @@ export interface SshFrame {
   user: string;
   cwd: string;
   env: Record<string, string>;
+  aliases?: Record<string, string>;
   inUpperShell?: boolean;
 }
 
@@ -144,6 +145,7 @@ export interface TerminalTab {
   history: string[];
   pendingInteraction: PendingInteraction | null;
   editor: EditorState | null;
+  lastExitCode?: number;
   blenderOpen?: boolean;
   opencodeOpen?: boolean;
 }

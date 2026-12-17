@@ -18,6 +18,15 @@ interface SavedSession {
   activeTabId: string;
 }
 
+const DEFAULT_ZSH_ALIASES: Record<string, string> = {
+  ll: 'ls -al',
+  la: 'ls -A',
+  l: 'ls -lh',
+  'ls-al': 'ls -al',
+  '..': 'cd ..',
+  '...': 'cd ../..',
+};
+
 function createInitialTab(id = 'tab-1'): TerminalTab {
   return {
     id,
@@ -29,18 +38,23 @@ function createInitialTab(id = 'tab-1'): TerminalTab {
         cwd: '/home/guest',
         env: {
           USER: 'guest',
+          LOGNAME: 'guest',
           HOME: '/home/guest',
           HOSTNAME: 'workstation',
           PATH: '/usr/local/bin:/usr/bin:/bin',
-          SHELL: '/bin/relaysh',
+          SHELL: '/bin/zsh',
+          ZSH_VERSION: '5.9',
+          HISTFILE: '/home/guest/.zsh_history',
           EDITOR: 'vim',
           TERM: 'xterm-256color',
           PWD: '/home/guest',
         },
+        aliases: { ...DEFAULT_ZSH_ALIASES },
       },
     ],
     lines: [],
     history: [],
+    lastExitCode: 0,
     pendingInteraction: null,
     editor: null,
   };
@@ -67,13 +81,29 @@ function loadSavedSession(machines: Record<string, HostMachine>): SavedSession {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SavedSession>;
       if (Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
-        const validTabs = parsed.tabs.filter((t): t is TerminalTab => {
-          if (!t || typeof t.id !== 'string' || !Array.isArray(t.stack) || t.stack.length === 0) {
-            return false;
-          }
-          const top = t.stack[t.stack.length - 1];
-          return Boolean(machines[top.machineId]?.users[top.user]);
-        });
+        const validTabs = parsed.tabs
+          .filter((t): t is TerminalTab => {
+            if (!t || typeof t.id !== 'string' || !Array.isArray(t.stack) || t.stack.length === 0) {
+              return false;
+            }
+            const top = t.stack[t.stack.length - 1];
+            return Boolean(machines[top.machineId]?.users[top.user]);
+          })
+          .map((t) => ({
+            ...t,
+            stack: t.stack.map((frame) => ({
+              ...frame,
+              env: {
+                ...frame.env,
+                SHELL:
+                  !frame.env.SHELL || frame.env.SHELL === '/bin/relaysh'
+                    ? '/bin/zsh'
+                    : frame.env.SHELL,
+                ZSH_VERSION: frame.env.ZSH_VERSION || '5.9',
+              },
+              aliases: frame.aliases || { ...DEFAULT_ZSH_ALIASES },
+            })),
+          }));
         if (validTabs.length > 0) {
           const activeId =
             typeof parsed.activeTabId === 'string' && validTabs.some((t) => t.id === parsed.activeTabId)

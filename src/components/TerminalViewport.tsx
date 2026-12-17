@@ -97,6 +97,9 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   );
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [reverseSearchActive, setReverseSearchActive] = useState(false);
+  const [reverseSearchQuery, setReverseSearchQuery] = useState('');
+  const [reverseSearchOffset, setReverseSearchOffset] = useState(0);
 
   // Editor / Pager local state
   const [editorDraft, setEditorDraft] = useState('');
@@ -152,6 +155,9 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   useEffect(() => {
     setSuggestions([]);
     setHistoryIndex(-1);
+    setReverseSearchActive(false);
+    setReverseSearchQuery('');
+    setReverseSearchOffset(0);
     const saved =
       activeTab?.pendingInteraction?.kind === 'ssh-password'
         ? ''
@@ -198,9 +204,22 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   const isPasswordPrompt = activeTab.pendingInteraction?.kind === 'ssh-password';
   const isFingerprintPrompt = activeTab.pendingInteraction?.kind === 'ssh-fingerprint';
 
+  const reverseSearchMatches = reverseSearchActive
+    ? [...activeTab.history]
+        .reverse()
+        .filter((h) => !reverseSearchQuery || h.toLowerCase().includes(reverseSearchQuery.toLowerCase()))
+    : [];
+  const reverseMatchedCmd =
+    reverseSearchMatches.length > 0
+      ? reverseSearchMatches[reverseSearchOffset % reverseSearchMatches.length]
+      : '';
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const val = inputValue;
+    const val = reverseSearchActive ? reverseMatchedCmd : inputValue;
+    setReverseSearchActive(false);
+    setReverseSearchQuery('');
+    setReverseSearchOffset(0);
     setInputValue('');
     writeDraftValue(STORAGE_KEY_INPUT_DRAFTS, activeTab.id, null);
     setHistoryIndex(-1);
@@ -283,9 +302,101 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     const key = e.key.toLowerCase();
 
+    if (reverseSearchActive) {
+      if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'r') {
+        e.preventDefault();
+        if (reverseSearchMatches.length > 0) {
+          setReverseSearchOffset((o) => (o + 1) % reverseSearchMatches.length);
+        }
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.metaKey && (key === 'c' || key === 'g')) {
+        e.preventDefault();
+        setReverseSearchActive(false);
+        setReverseSearchQuery('');
+        setReverseSearchOffset(0);
+        return;
+      }
+      if (e.key === 'Escape' || e.key === 'Tab' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (reverseMatchedCmd) setInputValue(reverseMatchedCmd);
+        setReverseSearchActive(false);
+        setReverseSearchQuery('');
+        setReverseSearchOffset(0);
+        return;
+      }
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        setReverseSearchQuery((q) => q.slice(0, -1));
+        setReverseSearchOffset(0);
+        return;
+      }
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setReverseSearchQuery((q) => q + e.key);
+        setReverseSearchOffset(0);
+        return;
+      }
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'r') {
+      if (activeTab.pendingInteraction) return;
+      e.preventDefault();
+      setReverseSearchActive(true);
+      setReverseSearchQuery('');
+      setReverseSearchOffset(0);
+      return;
+    }
+
     if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'l') {
       e.preventDefault();
       onClearTab(activeTab.id);
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'a') {
+      e.preventDefault();
+      e.currentTarget.setSelectionRange(0, 0);
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'e') {
+      e.preventDefault();
+      const len = e.currentTarget.value.length;
+      e.currentTarget.setSelectionRange(len, len);
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'u') {
+      e.preventDefault();
+      const pos = e.currentTarget.selectionStart ?? inputValue.length;
+      setInputValue(inputValue.slice(pos));
+      requestAnimationFrame(() => inputRef.current?.setSelectionRange(0, 0));
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'k') {
+      e.preventDefault();
+      const pos = e.currentTarget.selectionStart ?? inputValue.length;
+      setInputValue(inputValue.slice(0, pos));
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'w') {
+      e.preventDefault();
+      const pos = e.currentTarget.selectionStart ?? inputValue.length;
+      const before = inputValue.slice(0, pos).replace(/\s*\S+\s*$/, '');
+      const after = inputValue.slice(pos);
+      setInputValue(before + after);
+      requestAnimationFrame(() => inputRef.current?.setSelectionRange(before.length, before.length));
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey && key === 'd') {
+      if (inputValue === '' && !activeTab.pendingInteraction) {
+        e.preventDefault();
+        onExecuteCommand(activeTab.id, 'exit');
+      }
       return;
     }
 
@@ -924,6 +1035,10 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
                 </span>
               ) : isFingerprintPrompt ? (
                 <span className="text-amber-300">{'(yes/no): '}</span>
+              ) : reverseSearchActive ? (
+                <span className="text-amber-300">
+                  {`(${reverseMatchedCmd ? 'bck-i-search' : 'failing bck-i-search'}) \`${reverseSearchQuery}': `}
+                </span>
               ) : (
                 promptSegments.map((seg, idx) => (
                   <span
@@ -941,8 +1056,11 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
             <input
               ref={inputRef}
               type={isPasswordPrompt ? 'password' : 'text'}
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
+              value={reverseSearchActive ? reverseMatchedCmd : inputValue}
+              readOnly={reverseSearchActive}
+              onChange={(e) => {
+                if (!reverseSearchActive) setInputValue(e.target.value);
+              }}
               onKeyDown={handleKeyDown}
               autoFocus
               autoComplete="off"
