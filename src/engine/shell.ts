@@ -229,6 +229,174 @@ function findMachineByHost(
   );
 }
 
+function hashHostString(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function ensureCustomMachineUser(machine: HostMachine, username: string) {
+  if (machine.users[username]) return;
+  const home = username === 'root' ? '/root' : `/home/${username}`;
+  const group = username === 'root' ? 'root' : username;
+  machine.users[username] = {
+    username,
+    password: '',
+    home,
+    group,
+    authorizedKeys: [],
+    shellBehavior: 'normal',
+  };
+
+  if (username === 'root') {
+    if (!machine.root.children['root']) {
+      machine.root.children['root'] = {
+        type: 'dir',
+        name: 'root',
+        mode: '0700',
+        owner: 'root',
+        group: 'root',
+        mtime: getCurrentTimestamp(),
+        children: {},
+      };
+    }
+  } else {
+    if (!machine.root.children['home'] || machine.root.children['home'].type !== 'dir') {
+      machine.root.children['home'] = {
+        type: 'dir',
+        name: 'home',
+        mode: '0755',
+        owner: 'root',
+        group: 'root',
+        mtime: getCurrentTimestamp(),
+        children: {},
+      };
+    }
+    const homeParent = machine.root.children['home'] as VfsDirectory;
+    if (!homeParent.children[username]) {
+      homeParent.children[username] = {
+        type: 'dir',
+        name: username,
+        mode: '0755',
+        owner: username,
+        group,
+        mtime: getCurrentTimestamp(),
+        children: {},
+      };
+    }
+  }
+
+  writeFileAtPath(
+    machine,
+    `${home}/.bashrc`,
+    'export PATH="/usr/local/bin:/usr/bin:/bin"\nalias ll="ls -al"\n',
+    username,
+    group,
+    false,
+    '0644'
+  );
+  writeFileAtPath(
+    machine,
+    `/etc/passwd`,
+    `${username}:x:1000:1000:${username}:${home}:/bin/bash\n`,
+    'root',
+    'root',
+    true,
+    '0644'
+  );
+}
+
+function resolveOrProvisionMachine(
+  machines: Record<string, HostMachine>,
+  hostOrIp: string,
+  currentMachine: HostMachine,
+  port = 22,
+  defaultUser = 'root'
+): HostMachine | undefined {
+  const existing = findMachineByHost(machines, hostOrIp, currentMachine);
+  if (existing) return existing;
+
+  const trimmed = hostOrIp.trim();
+  if (!trimmed || /\s/.test(trimmed) || trimmed.startsWith('-')) {
+    return undefined;
+  }
+
+  const key = trimmed.toLowerCase();
+  const h = hashHostString(key);
+  const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(trimmed);
+  const ip = isIpv4
+    ? trimmed
+    : `10.${(h & 0xff) % 240 + 10}.${((h >> 8) & 0xff)}.${(((h >> 16) & 0xff) % 250) + 2}`;
+  const fpToken = h.toString(36).toUpperCase().padStart(7, '0');
+  const now = getCurrentTimestamp();
+
+  const makeDir = (
+    name: string,
+    childrenList: VfsNode[],
+    mode = '0755',
+    owner = 'root',
+    group = 'root'
+  ): VfsDirectory => {
+    const children: Record<string, VfsNode> = {};
+    for (const c of childrenList) children[c.name] = c;
+    return { type: 'dir', name, mode, owner, group, mtime: now, children };
+  };
+
+  const makeFile = (
+    name: string,
+    content: string,
+    mode = '0644',
+    owner = 'root',
+    group = 'root'
+  ): VfsNode => ({
+    type: 'file',
+    name,
+    content,
+    mode,
+    owner,
+    group,
+    mtime: now,
+  });
+
+  const machine: HostMachine = {
+    id: key,
+    hostname: trimmed,
+    ip,
+    port,
+    role: 'Remote SSH Host',
+    osName: 'Ubuntu 24.04 LTS (Browser VM)',
+    arch: 'x86_64',
+    fingerprint: `SHA256:Host${fpToken}Ed25519Key`,
+    defaultUser,
+    isCustom: true,
+    motd: [
+      `Welcome to ${trimmed} (${ip}) — RelayOS Remote Host`,
+      `System load:  0.04   Processes: 84   Users logged in: 1`,
+    ],
+    users: {},
+    root: makeDir('/', [
+      makeDir('home', []),
+      makeDir('root', [], '0700'),
+      makeDir('etc', [
+        makeFile('hostname', `${trimmed}\n`),
+        makeFile('hosts', `127.0.0.1 localhost\n${ip} ${trimmed}\n`),
+        makeFile('os-release', 'NAME="Ubuntu"\nVERSION="24.04 LTS"\nID=ubuntu\n'),
+        makeFile('passwd', 'root:x:0:0:root:/root:/bin/bash\n'),
+      ]),
+      makeDir('usr', [makeDir('bin', [])]),
+      makeDir('tmp', [], '1777'),
+      makeDir('var', [makeDir('log', [])]),
+    ]),
+  };
+
+  ensureCustomMachineUser(machine, defaultUser);
+  machines[key] = machine;
+  return machine;
+}
+
 function isKnownHost(machine: HostMachine, home: string, host: string, ip: string): boolean {
   const kh = resolveNode(machine.root, `${home}/.ssh/known_hosts`, true);
   if (!kh || kh.type !== 'file') return false;
@@ -462,7 +630,7 @@ export function handlePendingInteraction(
     const targetMachine = machines[pending.targetMachineId];
     const targetUser = targetMachine.users[pending.targetUser];
 
-    if (targetUser && rawInput === targetUser.password) {
+    if (targetUser && (targetMachine.isCustom || rawInput === targetUser.password)) {
       const connected = completeSshConnection(
         machines,
         tab,
@@ -2092,9 +2260,10 @@ function runSingleCommand(
     const targetArg = args.find((a) => !a.startsWith('-'));
     if (!targetArg) return fail('Usage: ssh-copy-id [user@]hostname');
     const [uPart, hPart] = targetArg.includes('@') ? targetArg.split('@') : [null, targetArg];
-    const targetMachine = findMachineByHost(machines, hPart, machine);
+    const targetMachine = resolveOrProvisionMachine(machines, hPart, machine, 22, uPart || frame.user);
     if (!targetMachine) return fail(`ssh-copy-id: Could not resolve hostname ${hPart}`);
     const targetUser = uPart || targetMachine.defaultUser;
+    if (targetMachine.isCustom) ensureCustomMachineUser(targetMachine, targetUser);
     const remoteAccount = targetMachine.users[targetUser];
     if (!remoteAccount) return fail(`ssh-copy-id: user '${targetUser}' not found on ${targetMachine.hostname}`);
 
@@ -2112,18 +2281,55 @@ function runSingleCommand(
   }
 
   if (cmd === 'scp') {
-    if (args.length < 2) return fail('Usage: scp <local_file> <user@host:remote_path>');
-    const [srcArg, dstArg] = args;
+    const cleanArgs: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if ((args[i] === '-P' || args[i] === '-i') && args[i + 1]) {
+        i++;
+      } else if (!args[i].startsWith('-')) {
+        cleanArgs.push(args[i]);
+      }
+    }
+    if (cleanArgs.length < 2) return fail('Usage: scp <src> <dst> (e.g. scp file user@host:~/)');
+    const [srcArg, dstArg] = cleanArgs;
+
+    if (srcArg.includes(':') && !dstArg.includes(':')) {
+      const colonIdx = srcArg.indexOf(':');
+      const hostSpec = srcArg.slice(0, colonIdx);
+      const remotePathRaw = srcArg.slice(colonIdx + 1) || '~';
+      const [uPart, hPart] = hostSpec.includes('@') ? hostSpec.split('@') : [null, hostSpec];
+      const targetMachine = resolveOrProvisionMachine(machines, hPart, machine, 22, uPart || frame.user);
+      if (!targetMachine) return fail(`scp: Could not resolve hostname ${hPart}`);
+
+      const targetUser = uPart || targetMachine.defaultUser;
+      if (targetMachine.isCustom) ensureCustomMachineUser(targetMachine, targetUser);
+      const remoteAccount = targetMachine.users[targetUser];
+      if (!remoteAccount) return fail(`scp: invalid remote user '${targetUser}'`);
+
+      const absRemote = normalizePath(remotePathRaw, remoteAccount.home, remoteAccount.home);
+      const remoteNode = resolveNode(targetMachine.root, absRemote, true);
+      if (!remoteNode || remoteNode.type !== 'file') return fail(`scp: ${srcArg}: No such file`);
+
+      let absLocal = normalizePath(dstArg, frame.cwd, home);
+      const existingLocal = resolveNode(machine.root, absLocal, true);
+      if (existingLocal && existingLocal.type === 'dir') {
+        absLocal = absLocal === '/' ? `/${remoteNode.name}` : `${absLocal}/${remoteNode.name}`;
+      }
+      const err = writeFileAtPath(machine, absLocal, remoteNode.content, frame.user, group, false, remoteNode.mode);
+      if (err) return fail(`scp: ${err}`);
+      return ok([textLine(`${remoteNode.name}  100%  ${remoteNode.content.length}B  14.2MB/s  00:00`, 'success')]);
+    }
+
     const colonIdx = dstArg.indexOf(':');
-    if (colonIdx === -1) return fail('scp: remote destination must include ":"');
+    if (colonIdx === -1) return fail('scp: source or destination must include ":"');
 
     const hostSpec = dstArg.slice(0, colonIdx);
     const remotePathRaw = dstArg.slice(colonIdx + 1) || '~';
     const [uPart, hPart] = hostSpec.includes('@') ? hostSpec.split('@') : [null, hostSpec];
-    const targetMachine = findMachineByHost(machines, hPart, machine);
+    const targetMachine = resolveOrProvisionMachine(machines, hPart, machine, 22, uPart || frame.user);
     if (!targetMachine) return fail(`scp: Could not resolve hostname ${hPart}`);
 
     const targetUser = uPart || targetMachine.defaultUser;
+    if (targetMachine.isCustom) ensureCustomMachineUser(targetMachine, targetUser);
     const remoteAccount = targetMachine.users[targetUser];
     if (!remoteAccount) return fail(`scp: invalid remote user '${targetUser}'`);
 
@@ -2180,18 +2386,29 @@ function runSingleCommand(
     const matchedConfig = sshConfigs.find((c) => c.hostPattern.toLowerCase() === parsedHost.toLowerCase());
 
     const resolvedHostName = matchedConfig?.hostName || parsedHost;
-    const targetMachine = findMachineByHost(machines, resolvedHostName, machine);
+    const requestedPort = explicitPort ?? matchedConfig?.port ?? 22;
+    const requestedUser = explicitUser || parsedUser || matchedConfig?.user || frame.user || 'root';
+    const targetMachine = resolveOrProvisionMachine(
+      machines,
+      resolvedHostName,
+      machine,
+      requestedPort,
+      requestedUser
+    );
 
     if (!targetMachine) {
       return fail(`ssh: Could not resolve hostname ${parsedHost}: Name or service not known`);
     }
 
-    const port = explicitPort ?? matchedConfig?.port ?? (resolvedHostName === 'localhost' ? targetMachine.port : 22);
-    if (port !== targetMachine.port) {
+    const port = explicitPort ?? matchedConfig?.port ?? (resolvedHostName === 'localhost' ? targetMachine.port : targetMachine.isCustom ? targetMachine.port : 22);
+    if (!targetMachine.isCustom && port !== targetMachine.port) {
       return fail(`ssh: connect to host ${targetMachine.hostname} port ${port}: Connection refused`);
     }
 
     const targetUser = explicitUser || parsedUser || matchedConfig?.user || targetMachine.defaultUser;
+    if (targetMachine.isCustom) {
+      ensureCustomMachineUser(targetMachine, targetUser);
+    }
     const targetAccount = targetMachine.users[targetUser];
     if (!targetAccount) {
       return fail(`ssh: user '${targetUser}' is not configured on ${targetMachine.hostname}`);
@@ -2266,7 +2483,7 @@ function runSingleCommand(
   if (cmd === 'ping') {
     const hostArg = args.find((a) => !a.startsWith('-'));
     if (!hostArg) return fail('ping: usage error: Destination address required');
-    const target = findMachineByHost(machines, hostArg, machine);
+    const target = resolveOrProvisionMachine(machines, hostArg, machine, 22, frame.user);
     if (!target) return fail(`ping: ${hostArg}: Name or service not known`);
     return ok([
       textLine(`PING ${target.hostname} (${target.ip}) 56(84) bytes of data.`, 'default'),
