@@ -11,6 +11,8 @@ interface TerminalViewportProps {
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCreateTab: () => void;
+  onNewSession: () => void;
+  onLogout: () => void;
   onExecuteCommand: (tabId: string, rawInput: string) => void;
   onAbortInteraction: (tabId: string) => void;
   onClearTab: (tabId: string) => void;
@@ -77,6 +79,8 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   onSelectTab,
   onCloseTab,
   onCreateTab,
+  onNewSession,
+  onLogout,
   onExecuteCommand,
   onAbortInteraction,
   onClearTab,
@@ -664,13 +668,32 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onClearTab(activeTab.id)}
-          className="text-slate-500 hover:text-slate-300 transition-colors whitespace-nowrap shrink-0"
-        >
-          clear
-        </button>
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={onNewSession}
+            title="Start a fresh terminal session without the current screen"
+            className="text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            New Session
+          </button>
+          <span className="text-slate-700 select-none" aria-hidden="true">·</span>
+          <button
+            type="button"
+            onClick={() => onClearTab(activeTab.id)}
+            className="text-slate-500 hover:text-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            clear
+          </button>
+          <span className="text-slate-700 select-none" aria-hidden="true">·</span>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="text-slate-400 hover:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Log Out
+          </button>
+        </div>
       </div>
 
       {/* Blender 3D Viewport, OpenCode TUI, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}

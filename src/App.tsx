@@ -1,16 +1,21 @@
 import { useEffect, useState } from 'react';
-import { createInitialMachines } from './data/virtualSystems';
+import { createInitialMachines, provisionLocalAccount } from './data/virtualSystems';
 import {
   executeShellInput,
   getActiveFrame,
   textLine,
 } from './engine/shell';
-import { normalizePath, resolveNode, writeFileAtPath } from './engine/vfs';
-import { HostMachine, TerminalTab } from './types/terminal';
+import { cloneMachineMap, normalizePath, resolveNode, writeFileAtPath } from './engine/vfs';
+import { HostMachine, TerminalTab, UserProfile } from './types/terminal';
+import { LoginScreen } from './components/LoginScreen';
 import { TerminalViewport } from './components/TerminalViewport';
 
 const STORAGE_KEY_MACHINES = 'relayterm_virtual_machines_v3';
 const STORAGE_KEY_SESSION = 'terminal_session_v1';
+const STORAGE_KEY_PROFILE = 'terminal_profile_v1';
+const STORAGE_KEY_SAVED_PROFILES = 'terminal_saved_profiles_v1';
+const STORAGE_KEY_INPUT_DRAFTS = 'terminal_input_drafts_v1';
+const STORAGE_KEY_EDITOR_DRAFTS = 'terminal_editor_drafts_v1';
 const MAX_PERSISTED_LINES = 1500;
 
 interface SavedSession {
@@ -27,27 +32,37 @@ const DEFAULT_ZSH_ALIASES: Record<string, string> = {
   '...': 'cd ../..',
 };
 
-function createInitialTab(id = 'tab-1'): TerminalTab {
+function clearDraftStorage() {
+  try {
+    localStorage.removeItem(STORAGE_KEY_INPUT_DRAFTS);
+    localStorage.removeItem(STORAGE_KEY_EDITOR_DRAFTS);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function createInitialTab(id: string, username: string, hostname: string): TerminalTab {
+  const home = username === 'root' ? '/root' : `/home/${username}`;
   return {
     id,
-    title: 'guest@workstation',
+    title: `${username}@${hostname}`,
     stack: [
       {
         machineId: 'local',
-        user: 'guest',
-        cwd: '/home/guest',
+        user: username,
+        cwd: home,
         env: {
-          USER: 'guest',
-          LOGNAME: 'guest',
-          HOME: '/home/guest',
-          HOSTNAME: 'workstation',
+          USER: username,
+          LOGNAME: username,
+          HOME: home,
+          HOSTNAME: hostname,
           PATH: '/usr/local/bin:/usr/bin:/bin',
           SHELL: '/bin/zsh',
           ZSH_VERSION: '5.9',
-          HISTFILE: '/home/guest/.zsh_history',
+          HISTFILE: `${home}/.zsh_history`,
           EDITOR: 'vim',
           TERM: 'xterm-256color',
-          PWD: '/home/guest',
+          PWD: home,
         },
         aliases: { ...DEFAULT_ZSH_ALIASES },
       },
@@ -75,7 +90,51 @@ function loadSavedMachines(): Record<string, HostMachine> {
   return createInitialMachines();
 }
 
-function loadSavedSession(machines: Record<string, HostMachine>): SavedSession {
+function loadSavedProfile(): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PROFILE);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UserProfile>;
+      if (parsed && typeof parsed.username === 'string' && typeof parsed.hostname === 'string') {
+        return {
+          username: parsed.username,
+          hostname: parsed.hostname,
+          loggedIn: Boolean(parsed.loggedIn),
+          lastUsedAt: parsed.lastUsedAt,
+        };
+      }
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return null;
+}
+
+function loadSavedProfilesList(): UserProfile[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_SAVED_PROFILES);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (p): p is UserProfile =>
+            Boolean(p && typeof p.username === 'string' && typeof p.hostname === 'string')
+        );
+      }
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return [];
+}
+
+function loadSavedSession(
+  machines: Record<string, HostMachine>,
+  profile: UserProfile | null
+): SavedSession {
+  const fallbackUser = profile?.username || 'user';
+  const fallbackHost = profile?.hostname || 'computer';
+
   try {
     const raw = localStorage.getItem(STORAGE_KEY_SESSION);
     if (raw) {
@@ -116,7 +175,7 @@ function loadSavedSession(machines: Record<string, HostMachine>): SavedSession {
   } catch {
     // Fall back to fresh tab
   }
-  const initialTab = createInitialTab('tab-1');
+  const initialTab = createInitialTab(`tab-${Date.now()}`, fallbackUser, fallbackHost);
   return { tabs: [initialTab], activeTabId: initialTab.id };
 }
 
@@ -141,8 +200,17 @@ function persistSession(tabs: TerminalTab[], activeTabId: string) {
 }
 
 export default function App() {
-  const [machines, setMachines] = useState<Record<string, HostMachine>>(loadSavedMachines);
-  const [initialSession] = useState<SavedSession>(() => loadSavedSession(machines));
+  const [profile, setProfile] = useState<UserProfile | null>(loadSavedProfile);
+  const [savedProfiles, setSavedProfiles] = useState<UserProfile[]>(loadSavedProfilesList);
+  const [machines, setMachines] = useState<Record<string, HostMachine>>(() => {
+    const initial = loadSavedMachines();
+    const savedProf = loadSavedProfile();
+    if (savedProf?.loggedIn && savedProf.username && savedProf.hostname) {
+      provisionLocalAccount(initial.local, savedProf.username, savedProf.hostname);
+    }
+    return initial;
+  });
+  const [initialSession] = useState<SavedSession>(() => loadSavedSession(machines, profile));
   const [tabs, setTabs] = useState<TerminalTab[]>(initialSession.tabs);
   const [activeTabId, setActiveTabId] = useState<string>(initialSession.activeTabId);
 
@@ -155,17 +223,111 @@ export default function App() {
   }, [machines]);
 
   useEffect(() => {
-    persistSession(tabs, activeTabId);
-  }, [tabs, activeTabId]);
+    try {
+      if (profile) {
+        localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify(profile));
+      } else {
+        localStorage.removeItem(STORAGE_KEY_PROFILE);
+      }
+    } catch {
+      // Ignore quota errors
+    }
+  }, [profile]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_SAVED_PROFILES, JSON.stringify(savedProfiles));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [savedProfiles]);
+
+  useEffect(() => {
+    if (profile?.loggedIn) {
+      persistSession(tabs, activeTabId);
+    }
+  }, [tabs, activeTabId, profile?.loggedIn]);
+
+  const handleLogin = (rawUsername: string, rawHostname: string) => {
+    const cloned = cloneMachineMap(machines);
+    const { username, hostname } = provisionLocalAccount(cloned.local, rawUsername, rawHostname);
+    const nextProfile: UserProfile = {
+      username,
+      hostname,
+      loggedIn: true,
+      lastUsedAt: Date.now(),
+    };
+
+    clearDraftStorage();
+    const freshTab = createInitialTab(`tab-${Date.now()}`, username, hostname);
+
+    setMachines(cloned);
+    setProfile(nextProfile);
+    setSavedProfiles((prev) => {
+      const filtered = prev.filter(
+        (p) => !(p.username === username && p.hostname === hostname)
+      );
+      return [nextProfile, ...filtered].slice(0, 8);
+    });
+    setTabs([freshTab]);
+    setActiveTabId(freshTab.id);
+  };
+
+  const handleRemoveSavedProfile = (username: string, hostname: string) => {
+    setSavedProfiles((prev) =>
+      prev.filter((p) => !(p.username === username && p.hostname === hostname))
+    );
+  };
+
+  const handleLogout = () => {
+    clearDraftStorage();
+    try {
+      localStorage.removeItem(STORAGE_KEY_SESSION);
+    } catch {
+      // Ignore storage errors
+    }
+    setProfile((prev) =>
+      prev ? { ...prev, loggedIn: false } : null
+    );
+  };
+
+  const handleNewSession = () => {
+    const username = profile?.username || machines.local.defaultUser || 'user';
+    const hostname = profile?.hostname || machines.local.hostname || 'computer';
+    clearDraftStorage();
+    const freshTab = createInitialTab(`tab-${Date.now()}`, username, hostname);
+    setTabs([freshTab]);
+    setActiveTabId(freshTab.id);
+  };
 
   const handleExecuteCommand = (tabId: string, rawInput: string) => {
     const targetTab = tabs.find((t) => t.id === tabId);
     if (!targetTab) return;
 
     const outcome = executeShellInput(rawInput, { machines, tab: targetTab });
+    if (outcome.shouldLogout) {
+      handleLogout();
+      return;
+    }
+
+    if (outcome.shouldCloseTab) {
+      if (tabs.length <= 1) {
+        handleLogout();
+      } else {
+        handleCloseTab(tabId);
+      }
+      return;
+    }
+
     if (outcome.shouldResetWorld) {
-      setMachines(createInitialMachines());
-      setTabs((prev) => prev.map((t) => (t.id === tabId ? outcome.tab : t)));
+      const resetMachines = createInitialMachines();
+      const username = profile?.username || 'user';
+      const hostname = profile?.hostname || 'computer';
+      provisionLocalAccount(resetMachines.local, username, hostname);
+      setMachines(resetMachines);
+      const fresh = createInitialTab(tabId, username, hostname);
+      fresh.lines = outcome.tab.lines;
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? fresh : t)));
       return;
     }
 
@@ -188,8 +350,10 @@ export default function App() {
   };
 
   const handleCreateTab = () => {
+    const username = profile?.username || machines.local.defaultUser || 'user';
+    const hostname = profile?.hostname || machines.local.hostname || 'computer';
     const nextId = `tab-${Date.now()}`;
-    setTabs((prev) => [...prev, createInitialTab(nextId)]);
+    setTabs((prev) => [...prev, createInitialTab(nextId, username, hostname)]);
     setActiveTabId(nextId);
   };
 
@@ -352,6 +516,18 @@ export default function App() {
     }));
   };
 
+  if (!profile?.loggedIn) {
+    return (
+      <LoginScreen
+        savedProfiles={savedProfiles}
+        initialUsername={profile?.username || ''}
+        initialHostname={profile?.hostname}
+        onLogin={handleLogin}
+        onRemoveProfile={handleRemoveSavedProfile}
+      />
+    );
+  }
+
   return (
     <main className="h-screen w-screen flex flex-col bg-[#0A0D12] overflow-hidden">
       <TerminalViewport
@@ -361,6 +537,8 @@ export default function App() {
         onSelectTab={setActiveTabId}
         onCloseTab={handleCloseTab}
         onCreateTab={handleCreateTab}
+        onNewSession={handleNewSession}
+        onLogout={handleLogout}
         onExecuteCommand={handleExecuteCommand}
         onAbortInteraction={handleAbortInteraction}
         onClearTab={handleClearTab}

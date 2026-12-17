@@ -64,6 +64,8 @@ export interface ExecutionOutcome {
   machines: Record<string, HostMachine>;
   tab: TerminalTab;
   shouldResetWorld?: boolean;
+  shouldLogout?: boolean;
+  shouldCloseTab?: boolean;
 }
 
 export function getActiveFrame(tab: TerminalTab): SshFrame {
@@ -799,7 +801,13 @@ export function executeShellInput(
       return { machines, tab };
     }
     const upperRes = runShellStatement(trimmed.toUpperCase(), machines, tab);
-    return { machines, tab: upperRes.tab, shouldResetWorld: upperRes.shouldResetWorld };
+    return {
+      machines,
+      tab: upperRes.tab,
+      shouldResetWorld: upperRes.shouldResetWorld,
+      shouldLogout: upperRes.shouldLogout,
+      shouldCloseTab: upperRes.shouldCloseTab,
+    };
   }
 
   const res = runShellStatement(trimmed, machines, tab);
@@ -808,6 +816,8 @@ export function executeShellInput(
     machines,
     tab: res.tab,
     shouldResetWorld: res.shouldResetWorld,
+    shouldLogout: res.shouldLogout,
+    shouldCloseTab: res.shouldCloseTab,
   };
 }
 
@@ -868,7 +878,12 @@ function runShellStatement(
   rawStatement: string,
   machines: Record<string, HostMachine>,
   tab: TerminalTab
-): { tab: TerminalTab; shouldResetWorld?: boolean } {
+): {
+  tab: TerminalTab;
+  shouldResetWorld?: boolean;
+  shouldLogout?: boolean;
+  shouldCloseTab?: boolean;
+} {
   const strippedComment = rawStatement.trim();
   if (!strippedComment || strippedComment.startsWith('#')) {
     return { tab };
@@ -924,8 +939,13 @@ function runShellStatement(
       const result = executePipeline(node.cmd, machines, tab, false, null);
       tab = { ...result.tab, lastExitCode: result.success ? 0 : 1 };
       prevSuccess = result.success;
-      if (result.shouldResetWorld) {
-        return { tab, shouldResetWorld: true };
+      if (result.shouldResetWorld || result.shouldLogout || result.shouldCloseTab) {
+        return {
+          tab,
+          shouldResetWorld: result.shouldResetWorld,
+          shouldLogout: result.shouldLogout,
+          shouldCloseTab: result.shouldCloseTab,
+        };
       }
       if (tab.pendingInteraction || tab.editor) {
         break;
@@ -943,7 +963,14 @@ function executePipeline(
   tab: TerminalTab,
   collectOnly = false,
   initialStdin: string | null = null
-): { tab: TerminalTab; success: boolean; shouldResetWorld?: boolean; collected: TerminalLine[] } {
+): {
+  tab: TerminalTab;
+  success: boolean;
+  shouldResetWorld?: boolean;
+  shouldLogout?: boolean;
+  shouldCloseTab?: boolean;
+  collected: TerminalLine[];
+} {
   const stages = splitUnquoted(pipelineStr, '|').map((s) => s.trim()).filter(Boolean);
   if (stages.length === 0) return { tab, success: true, collected: [] };
 
@@ -1109,8 +1136,15 @@ function executePipeline(
         : outcome.tab;
     success = outcome.success;
 
-    if (outcome.shouldResetWorld) {
-      return { tab, success: true, shouldResetWorld: true, collected: [] };
+    if (outcome.shouldResetWorld || outcome.shouldLogout || outcome.shouldCloseTab) {
+      return {
+        tab,
+        success: true,
+        shouldResetWorld: outcome.shouldResetWorld,
+        shouldLogout: outcome.shouldLogout,
+        shouldCloseTab: outcome.shouldCloseTab,
+        collected: [],
+      };
     }
 
     if (outcome.clearScreen) {
@@ -1212,6 +1246,8 @@ interface SingleCommandOutcome {
   success: boolean;
   clearScreen?: boolean;
   shouldResetWorld?: boolean;
+  shouldLogout?: boolean;
+  shouldCloseTab?: boolean;
 }
 
 function runSingleCommand(
@@ -1299,7 +1335,9 @@ function runSingleCommand(
   }
 
   if (cmd === 'pwd') return ok([textLine(frame.cwd, 'default')]);
-  if (cmd === 'clear') return { tab, output: [], success: true, clearScreen: true };
+  if (cmd === 'clear' || cmd === 'reset') {
+    return { tab, output: [], success: true, clearScreen: true };
+  }
 
   if (cmd === 'cd') {
     const dest = args[0] || '~';
@@ -2028,7 +2066,14 @@ function runSingleCommand(
     }
     if (args[0] === '-c' && args[1]) {
       const res = runShellStatement(args[1], machines, tab);
-      return { tab: res.tab, output: [], success: true, shouldResetWorld: res.shouldResetWorld };
+      return {
+        tab: res.tab,
+        output: [],
+        success: true,
+        shouldResetWorld: res.shouldResetWorld,
+        shouldLogout: res.shouldLogout,
+        shouldCloseTab: res.shouldCloseTab,
+      };
     }
     if (args.length === 0) {
       if (stdin !== null) {
@@ -2728,7 +2773,10 @@ function runSingleCommand(
         success: true,
       };
     }
-    return ok([textLine('Already at the root local shell session.', 'muted')]);
+    if (cmd === 'logout') {
+      return { tab, output: [], success: true, shouldLogout: true };
+    }
+    return { tab, output: [], success: true, shouldCloseTab: true };
   }
 
   if (cmd === 'ping') {

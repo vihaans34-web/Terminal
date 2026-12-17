@@ -153,3 +153,11 @@ export interface TerminalTab {
 export interface VirtualWorldState {
   machines: Record<string, HostMachine>;
 }
+
+export interface UserProfile {
+  username: string;
+  hostname: string;
+  loggedIn: boolean;
+  lastUsedAt?: number;
+}
+

@@ -88,6 +88,144 @@ function padToSize(text: string, targetBytes: number): string {
   return text + ' '.repeat(targetBytes - text.length - 1) + '\n';
 }
 
+export function sanitizeUnixName(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/^[-.]+|[-.]+$/g, '');
+  return cleaned || fallback;
+}
+
+export function provisionLocalAccount(
+  localMachine: HostMachine,
+  rawUsername: string,
+  rawHostname: string
+): { username: string; hostname: string } {
+  const username = sanitizeUnixName(rawUsername, 'user');
+  const hostname = sanitizeUnixName(rawHostname, 'computer');
+  const homePath = username === 'root' ? '/root' : `/home/${username}`;
+  const group = username === 'root' ? 'root' : 'staff';
+  const pubKey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKm9vX8qR2pL7tN4wB6yC1zD5eF0gH3jI9sA ${username}@${hostname}`;
+
+  localMachine.hostname = hostname;
+  localMachine.defaultUser = username;
+
+  if (!localMachine.users[username]) {
+    localMachine.users[username] = {
+      username,
+      password: username,
+      home: homePath,
+      group,
+      authorizedKeys: [pubKey],
+    };
+  }
+
+  // Ensure /home exists if non-root
+  if (username !== 'root') {
+    if (!localMachine.root.children.home || localMachine.root.children.home.type !== 'dir') {
+      localMachine.root.children.home = dir('home', [], '0755', 'root', 'wheel');
+    }
+    const homeParent = localMachine.root.children.home as VfsDirectory;
+    if (!homeParent.children[username] || homeParent.children[username].type !== 'dir') {
+      homeParent.children[username] = dir(
+        username,
+        [
+          dir(
+            '.ssh',
+            [
+              file('id_ed25519', LOCAL_PRIVATE_KEY, '0600', username, group, 'Dec 10 08:12'),
+              file('id_ed25519.pub', pubKey + '\n', '0644', username, group, 'Dec 10 08:12'),
+              file(
+                'config',
+                `Host bandit\n  HostName bandit.labs.overthewire.org\n  User bandit0\n  Port 2220\n\nHost atlas\n  HostName atlas-node\n  User ops\n  Port 22\n  IdentityFile ~/.ssh/id_ed25519\n`,
+                '0600',
+                username,
+                group,
+                'Dec 14 16:40'
+              ),
+              file(
+                'known_hosts',
+                '# Populated automatically after verifying remote SSH host fingerprints\n',
+                '0644',
+                username,
+                group,
+                'Dec 15 09:00'
+              ),
+            ],
+            '0700',
+            username,
+            group,
+            'Dec 14 16:40'
+          ),
+          file(
+            '.zshrc',
+            `# ~/.zshrc — zsh 5.9 interactive configuration\nexport SHELL="/bin/zsh"\nexport PATH="/usr/local/bin:/usr/bin:/bin"\nexport EDITOR="vim"\nsetopt AUTO_CD\nalias ll="ls -al"\nalias la="ls -A"\nalias l="ls -lh"\nalias ..="cd .."\nalias ...="cd ../.."\n`,
+            '0644',
+            username,
+            group
+          ),
+          file('.zsh_history', '', '0600', username, group),
+          file(
+            '.bashrc',
+            `export PATH="/usr/local/bin:/usr/bin:/bin"\nexport EDITOR="vim"\nalias ll="ls -al"\nalias ls-al="ls -al"\n`,
+            '0644',
+            username,
+            group
+          ),
+          file(
+            'readme.txt',
+            `Welcome to Terminal, ${username}!\n\nConnect to Bandit: ssh bandit0@bandit.labs.overthewire.org -p 2220 (password: bandit0)\n`,
+            '0644',
+            username,
+            group
+          ),
+          dir(
+            'projects',
+            [file('deploy.sh', '#!/bin/sh\necho "Ready"\n', '0755', username, group)],
+            '0755',
+            username,
+            group
+          ),
+        ],
+        '0755',
+        username,
+        group
+      );
+    }
+  }
+
+  // Update /etc/hostname, /etc/hosts, and /etc/passwd
+  const etcNode = localMachine.root.children.etc;
+  if (etcNode && etcNode.type === 'dir') {
+    etcNode.children.hostname = file('hostname', `${hostname}\n`, '0644', 'root', 'wheel');
+    etcNode.children.hosts = file(
+      'hosts',
+      `127.0.0.1 localhost ${hostname}\n185.206.144.84 bandit.labs.overthewire.org bandit\n`,
+      '0644',
+      'root',
+      'wheel'
+    );
+    const passwdNode = etcNode.children.passwd;
+    const existingPasswd =
+      passwdNode && passwdNode.type === 'file'
+        ? passwdNode.content
+        : 'root:x:0:0:root:/root:/bin/zsh\n';
+    if (!existingPasswd.split('\n').some((ln) => ln.startsWith(`${username}:`))) {
+      etcNode.children.passwd = file(
+        'passwd',
+        `${existingPasswd.trimEnd()}\n${username}:x:1001:1000:${username}:${homePath}:/bin/zsh\n`,
+        '0644',
+        'root',
+        'wheel'
+      );
+    }
+  }
+
+  return { username, hostname };
+}
+
 export function createInitialMachines(): Record<string, HostMachine> {
   const banditPasswords: Record<string, string> = {
     bandit0: 'bandit0',
