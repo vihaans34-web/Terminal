@@ -104,21 +104,38 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   const [exInput, setExInput] = useState('');
   const [editorNotice, setEditorNotice] = useState('');
 
+  // Pager (`less` / `man`) local state
+  const [pagerSearching, setPagerSearching] = useState(false);
+  const [pagerSearchInput, setPagerSearchInput] = useState('');
+  const [pagerQuery, setPagerQuery] = useState('');
+  const [pagerMatchIdx, setPagerMatchIdx] = useState(0);
+  const [pagerTopLine, setPagerTopLine] = useState(1);
+  const [pagerHelpVisible, setPagerHelpVisible] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const exInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const pagerRef = useRef<HTMLDivElement>(null);
+  const pagerSearchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (activeTab?.editor) {
+      const isReadOnlyPager = activeTab.editor.mode === 'more' || activeTab.editor.mode === 'less';
       const draftKey = `${activeTab.id}:${activeTab.editor.filePath}`;
-      const savedDraft = readDraftMap(STORAGE_KEY_EDITOR_DRAFTS)[draftKey];
+      const savedDraft = isReadOnlyPager ? undefined : readDraftMap(STORAGE_KEY_EDITOR_DRAFTS)[draftKey];
       setEditorDraft(typeof savedDraft === 'string' ? savedDraft : activeTab.editor.content);
       setViSubMode(activeTab.editor.mode === 'nano' ? 'insert' : 'normal');
       setExInput('');
+      setPagerSearching(false);
+      setPagerSearchInput('');
+      setPagerQuery('');
+      setPagerMatchIdx(0);
+      setPagerTopLine(1);
+      setPagerHelpVisible(false);
       setEditorNotice(
         activeTab.editor.mode === 'more'
-          ? '--More-- (q: quit, :!sh / :e file)'
+          ? '--More-- (q: quit, Space/b/j/k: scroll, :!sh / :e file)'
           : activeTab.editor.mode === 'vi'
           ? `"${activeTab.editor.filePath}" [NORMAL] — i: insert, :wq save+quit, :q quit, :set shell=/bin/sh, :shell`
           : `Editing ${activeTab.editor.filePath} — Ctrl+S save, Esc exit`
@@ -152,6 +169,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
 
   useEffect(() => {
     if (!activeTab?.editor) return;
+    if (activeTab.editor.mode === 'more' || activeTab.editor.mode === 'less') return;
     const draftKey = `${activeTab.id}:${activeTab.editor.filePath}`;
     if (editorDraft === activeTab.editor.content) {
       writeDraftValue(STORAGE_KEY_EDITOR_DRAFTS, draftKey, null);
@@ -161,12 +179,18 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   }, [editorDraft, activeTab?.id, activeTab?.editor]);
 
   useEffect(() => {
-    if (viSubMode === 'command') {
+    if (activeTab?.editor?.mode === 'less') {
+      if (pagerSearching) {
+        pagerSearchRef.current?.focus();
+      } else {
+        pagerRef.current?.focus();
+      }
+    } else if (viSubMode === 'command') {
       exInputRef.current?.focus();
     } else if (activeTab?.editor) {
       textareaRef.current?.focus();
     }
-  }, [viSubMode, activeTab?.editor]);
+  }, [viSubMode, activeTab?.editor, pagerSearching]);
 
   if (!activeTab) return null;
 
@@ -416,6 +440,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
 
     if (activeTab.editor.mode === 'more') {
       if (e.ctrlKey || e.metaKey) return;
+      const el = textareaRef.current;
       if (e.key === 'q') {
         e.preventDefault();
         clearActiveEditorDraft();
@@ -426,6 +451,24 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
       } else if (e.key === 'v') {
         e.preventDefault();
         setEditorNotice('Switched to vi mode (i: insert, :wq save+quit, :q quit)');
+      } else if (e.key === ' ' || e.key === 'PageDown') {
+        e.preventDefault();
+        if (el) el.scrollTop += Math.max(48, el.clientHeight - 48);
+      } else if (e.key === 'b' || e.key === 'PageUp') {
+        e.preventDefault();
+        if (el) el.scrollTop -= Math.max(48, el.clientHeight - 48);
+      } else if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'Enter') {
+        e.preventDefault();
+        if (el) el.scrollTop += 24;
+      } else if (e.key === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (el) el.scrollTop -= 24;
+      } else if (e.key === 'g' || e.key === 'Home') {
+        e.preventDefault();
+        if (el) el.scrollTop = 0;
+      } else if (e.key === 'G' || e.key === 'End') {
+        e.preventDefault();
+        if (el) el.scrollTop = el.scrollHeight;
       } else {
         e.preventDefault();
       }
@@ -532,6 +575,246 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           onUpdateMachine={(updated) => onOpencodeUpdateMachine(activeTab.id, updated)}
           onQuit={() => onCloseOpencode(activeTab.id)}
         />
+      ) : activeTab.editor?.mode === 'less' ? (
+        (() => {
+          const pagerLines = activeTab.editor.content.split('\n');
+          const lowerQ = pagerQuery.trim().toLowerCase();
+          const matchedLineIndices: number[] = [];
+          if (lowerQ) {
+            pagerLines.forEach((ln, idx) => {
+              if (ln.toLowerCase().includes(lowerQ)) matchedLineIndices.push(idx);
+            });
+          }
+          const activeMatchLine =
+            matchedLineIndices.length > 0
+              ? matchedLineIndices[pagerMatchIdx % matchedLineIndices.length]
+              : -1;
+
+          const jumpToMatch = (targetIdx: number) => {
+            if (matchedLineIndices.length === 0) return;
+            const norm = ((targetIdx % matchedLineIndices.length) + matchedLineIndices.length) % matchedLineIndices.length;
+            setPagerMatchIdx(norm);
+            const lineIndex = matchedLineIndices[norm];
+            const el = pagerRef.current;
+            if (el) {
+              const targetTop = Math.max(0, lineIndex * 22 - el.clientHeight / 3);
+              el.scrollTop = targetTop;
+            }
+          };
+
+          const handleLessKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+            if (pagerSearching) return;
+            if (e.ctrlKey || e.metaKey) {
+              if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+                const sel = window.getSelection()?.toString() || '';
+                if (sel) {
+                  navigator.clipboard?.writeText(sel).catch(() => {});
+                  return;
+                }
+              } else {
+                return;
+              }
+            }
+            const el = pagerRef.current;
+            if (e.key === 'q' || e.key === 'Escape') {
+              e.preventDefault();
+              onCloseEditor(activeTab.id);
+            } else if (e.key === '/') {
+              e.preventDefault();
+              setPagerSearchInput(pagerQuery);
+              setPagerSearching(true);
+            } else if (e.key === 'h') {
+              e.preventDefault();
+              setPagerHelpVisible((v) => !v);
+            } else if (e.key === 'n' && matchedLineIndices.length > 0) {
+              e.preventDefault();
+              jumpToMatch(pagerMatchIdx + 1);
+            } else if (e.key === 'N' && matchedLineIndices.length > 0) {
+              e.preventDefault();
+              jumpToMatch(pagerMatchIdx - 1);
+            } else if (e.key === ' ' || e.key === 'PageDown' || e.key === 'f') {
+              e.preventDefault();
+              if (el) el.scrollTop += Math.max(44, el.clientHeight - 44);
+            } else if (e.key === 'b' || e.key === 'PageUp') {
+              e.preventDefault();
+              if (el) el.scrollTop -= Math.max(44, el.clientHeight - 44);
+            } else if (e.key === 'd') {
+              e.preventDefault();
+              if (el) el.scrollTop += Math.max(22, Math.floor(el.clientHeight / 2));
+            } else if (e.key === 'u') {
+              e.preventDefault();
+              if (el) el.scrollTop -= Math.max(22, Math.floor(el.clientHeight / 2));
+            } else if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'Enter') {
+              e.preventDefault();
+              if (el) el.scrollTop += 22;
+            } else if (e.key === 'k' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              if (el) el.scrollTop -= 22;
+            } else if (e.key === 'g' || e.key === 'Home') {
+              e.preventDefault();
+              if (el) el.scrollTop = 0;
+            } else if (e.key === 'G' || e.key === 'End') {
+              e.preventDefault();
+              if (el) el.scrollTop = el.scrollHeight;
+            }
+          };
+
+          const renderHighlightedLine = (line: string, lineIdx: number) => {
+            const isSectionHeader = /^(NAME|SYNOPSIS|DESCRIPTION|OPTIONS|EXAMPLES|EXIT STATUS|SEE ALSO)$/.test(
+              line.trim()
+            );
+            const isBanner = lineIdx === 0 || lineIdx === pagerLines.length - 1;
+            const isMatchedLine = lowerQ && line.toLowerCase().includes(lowerQ);
+
+            if (!isMatchedLine || !lowerQ) {
+              return (
+                <span
+                  className={
+                    isSectionHeader
+                      ? 'font-semibold text-sky-300'
+                      : isBanner
+                      ? 'font-semibold text-slate-300'
+                      : 'text-slate-200'
+                  }
+                >
+                  {line || ' '}
+                </span>
+              );
+            }
+
+            const lowerLine = line.toLowerCase();
+            const parts: React.ReactNode[] = [];
+            let pos = 0;
+            let k = 0;
+            while (pos < line.length) {
+              const found = lowerLine.indexOf(lowerQ, pos);
+              if (found === -1) {
+                parts.push(<span key={k++}>{line.slice(pos)}</span>);
+                break;
+              }
+              if (found > pos) {
+                parts.push(<span key={k++}>{line.slice(pos, found)}</span>);
+              }
+              parts.push(
+                <mark
+                  key={k++}
+                  className={
+                    lineIdx === activeMatchLine
+                      ? 'bg-amber-400 text-slate-950 rounded-xs px-0.5'
+                      : 'bg-amber-500/30 text-amber-200 rounded-xs'
+                  }
+                >
+                  {line.slice(found, found + lowerQ.length)}
+                </mark>
+              );
+              pos = found + lowerQ.length;
+            }
+            return <span className={isSectionHeader ? 'font-semibold text-sky-300' : 'text-slate-200'}>{parts}</span>;
+          };
+
+          return (
+            <div className="flex flex-1 flex-col min-h-0 font-mono text-[13px]">
+              <div
+                ref={pagerRef}
+                tabIndex={0}
+                onKeyDown={handleLessKeyDown}
+                onScroll={(e) => {
+                  const top = Math.max(1, Math.floor(e.currentTarget.scrollTop / 22) + 1);
+                  setPagerTopLine(Math.min(pagerLines.length, top));
+                }}
+                onClick={() => {
+                  const sel = window.getSelection();
+                  if (!sel || sel.isCollapsed || sel.toString().length === 0) {
+                    pagerRef.current?.focus();
+                  }
+                }}
+                className="flex-1 overflow-y-auto p-4 bg-[#0A0D12] select-text focus:outline-none leading-[22px]"
+              >
+                <div className="whitespace-pre font-mono">
+                  {pagerLines.map((line, idx) => (
+                    <div key={idx} className="min-h-[22px]">
+                      {renderHighlightedLine(line, idx)}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 px-4 py-2 bg-[#111620] border-t border-slate-800 text-xs shrink-0">
+                {pagerSearching ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const q = pagerSearchInput.trim();
+                      setPagerQuery(q);
+                      setPagerSearching(false);
+                      if (q) {
+                        const qLow = q.toLowerCase();
+                        const firstHit = pagerLines.findIndex((ln) => ln.toLowerCase().includes(qLow));
+                        if (firstHit !== -1) {
+                          setPagerMatchIdx(0);
+                          if (pagerRef.current) {
+                            pagerRef.current.scrollTop = Math.max(
+                              0,
+                              firstHit * 22 - pagerRef.current.clientHeight / 3
+                            );
+                          }
+                        }
+                      }
+                    }}
+                    className="flex items-center flex-1 gap-1"
+                  >
+                    <span className="text-amber-300">/</span>
+                    <input
+                      ref={pagerSearchRef}
+                      type="text"
+                      value={pagerSearchInput}
+                      onChange={(e) => setPagerSearchInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setPagerSearching(false);
+                        }
+                      }}
+                      placeholder="Search manual page (Enter to jump, Esc to cancel)"
+                      autoFocus
+                      className="flex-1 bg-transparent text-slate-100 focus:outline-none"
+                    />
+                  </form>
+                ) : (
+                  <span className="text-slate-300 truncate tabular-nums">
+                    {pagerHelpVisible
+                      ? 'Keys: Space/b page, j/k line, g/G top/bottom, /pattern search, n/N next/prev, q quit'
+                      : `${activeTab.editor.title || activeTab.editor.filePath}  line ${pagerTopLine}/${pagerLines.length}${
+                          lowerQ
+                            ? `  [${matchedLineIndices.length} match${matchedLineIndices.length === 1 ? '' : 'es'}]`
+                            : ''
+                        }  (press h for help or q to quit)`}
+                  </span>
+                )}
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPagerSearchInput(pagerQuery);
+                      setPagerSearching(true);
+                    }}
+                    className="text-slate-400 hover:text-slate-200"
+                  >
+                    Search (/)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCloseEditor(activeTab.id)}
+                    className="text-slate-300 hover:text-white font-medium"
+                  >
+                    Quit (q)
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()
       ) : activeTab.editor ? (
         <div className="flex flex-1 flex-col min-h-0 font-mono text-[13px]">
           <textarea

@@ -10,6 +10,12 @@ import {
   VfsNode,
 } from '../types/terminal';
 import { BANDIT17_PRIVATE_KEY, formatXxdDump } from '../data/virtualSystems';
+import {
+  findManEntries,
+  formatManPageText,
+  MAN_ENTRIES,
+  searchApropos,
+} from '../data/manPages';
 import { runGitCommand } from './git';
 import {
   installOpencodeToVfs,
@@ -910,7 +916,8 @@ function executePipeline(
     const cmd = expandedTokens[0];
     const args = expandedTokens.slice(1);
 
-    const outcome = runSingleCommand(cmd, args, stdinText, machines, tab);
+    const isOutputCaptured = !isLast || Boolean(redirectPath) || collectOnly;
+    const outcome = runSingleCommand(cmd, args, stdinText, machines, tab, isOutputCaptured);
     tab = outcome.tab;
     success = outcome.success;
 
@@ -1024,7 +1031,8 @@ function runSingleCommand(
   args: string[],
   stdin: string | null,
   machines: Record<string, HostMachine>,
-  tab: TerminalTab
+  tab: TerminalTab,
+  isOutputCaptured = false
 ): SingleCommandOutcome {
   const frame = getActiveFrame(tab);
   const machine = machines[frame.machineId];
@@ -1745,7 +1753,7 @@ function runSingleCommand(
     }
     const setuidFrame: SshFrame = { ...frame, user: targetUser };
     const tempTab: TerminalTab = { ...tab, stack: [...tab.stack.slice(0, -1), setuidFrame] };
-    const subRes = runSingleCommand(args[0], args.slice(1), stdin, machines, tempTab);
+    const subRes = runSingleCommand(args[0], args.slice(1), stdin, machines, tempTab, isOutputCaptured);
     return { tab, output: subRes.output, success: subRes.success };
   }
 
@@ -1879,6 +1887,43 @@ function runSingleCommand(
     return { tab: curTab, output: [], success: true };
   }
 
+  if (cmd === 'less') {
+    if (args.length === 0) {
+      if (stdin !== null) {
+        if (isOutputCaptured || tab.opencodeOpen) {
+          return ok(stdin.split('\n').map((l) => textLine(l)));
+        }
+        const editor: EditorState = {
+          mode: 'less',
+          filePath: '(stdin)',
+          title: 'Standard Input',
+          content: stdin,
+          isNew: false,
+        };
+        return { tab: { ...tab, editor }, output: [], success: true };
+      }
+      return fail('Missing filename ("less --help" for help)');
+    }
+    const targetFile = args.find((a) => !a.startsWith('-'));
+    if (!targetFile) return fail('Missing filename');
+    const abs = normalizePath(targetFile, frame.cwd, home);
+    const existing = resolveNode(machine.root, abs, true);
+    if (!existing) return fail(`${targetFile}: No such file or directory`);
+    if (existing.type === 'dir') return fail(`${targetFile} is a directory`);
+    const content = existing.type === 'file' ? existing.content : '';
+    if (isOutputCaptured || tab.opencodeOpen) {
+      return ok(content.split('\n').map((l) => textLine(l)));
+    }
+    const editor: EditorState = {
+      mode: 'less',
+      filePath: abs,
+      title: abs,
+      content,
+      isNew: false,
+    };
+    return { tab: { ...tab, editor }, output: [], success: true };
+  }
+
   if (cmd === 'more' || cmd === 'vi' || cmd === 'vim' || cmd === 'nano' || cmd === 'edit') {
     if (args.length === 0) return fail(`Usage: ${cmd} <filename>`);
     const abs = normalizePath(args[0], frame.cwd, home);
@@ -1908,7 +1953,7 @@ function runSingleCommand(
   if (cmd === 'sudo') {
     const clean = args.filter((a) => a !== '-S' && a !== '-k' && a !== '-E');
     if (clean.length === 0) return fail('usage: sudo <command>');
-    return runSingleCommand(clean[0], clean.slice(1), stdin, machines, tab);
+    return runSingleCommand(clean[0], clean.slice(1), stdin, machines, tab, isOutputCaptured);
   }
 
   if (
@@ -2510,7 +2555,186 @@ function runSingleCommand(
     };
   }
 
-  if (cmd === 'help' || cmd === 'man') {
+  if (cmd === 'whatis') {
+    if (args.length === 0) return fail('whatis what?');
+    const out: TerminalLine[] = [];
+    let anyFound = false;
+    for (const topic of args) {
+      if (topic.startsWith('-')) continue;
+      const matches = findManEntries(topic);
+      if (matches.length === 0) {
+        out.push(textLine(`${topic}: nothing appropriate.`, 'error'));
+      } else {
+        anyFound = true;
+        for (const m of matches) {
+          out.push(textLine(`${m.name} (${m.section})`.padEnd(20, ' ') + `- ${m.summary}`));
+        }
+      }
+    }
+    return { tab, output: out, success: anyFound };
+  }
+
+  if (cmd === 'apropos') {
+    const query = args.find((a) => !a.startsWith('-'));
+    if (!query) return fail('apropos what?');
+    const matches = searchApropos(query);
+    if (matches.length === 0) return fail(`${query}: nothing appropriate.`);
+    return ok(
+      matches.map((m) => textLine(`${m.name} (${m.section})`.padEnd(20, ' ') + `- ${m.summary}`))
+    );
+  }
+
+  if (cmd === 'man') {
+    let showAll = false;
+    let whatisMode = false;
+    let aproposMode = false;
+    let whereMode = false;
+    let localFileMode = false;
+    let pager = (frame.env.MANPAGER || frame.env.PAGER || '').toLowerCase();
+    const positional: string[] = [];
+
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-h' || a === '--help') {
+        return ok([
+          textLine('Usage: man [OPTION...] [SECTION] PAGE...', 'default'),
+          textLine('  -a, --all            display all matching manual pages'),
+          textLine('  -f, --whatis         equivalent to whatis'),
+          textLine('  -k, --apropos        equivalent to apropos'),
+          textLine('  -l, --local-file     interpret PAGE argument(s) as local filenames'),
+          textLine('  -P, --pager=PAGER    use program PAGER to display output (e.g. -P cat)'),
+          textLine('  -w, --where, --path  print physical location of man page(s)'),
+          textLine('  -h, --help           give this help list'),
+        ]);
+      } else if (a === '-a' || a === '--all') {
+        showAll = true;
+      } else if (a === '-f' || a === '--whatis') {
+        whatisMode = true;
+      } else if (a === '-k' || a === '--apropos') {
+        aproposMode = true;
+      } else if (a === '-w' || a === '--where' || a === '--path') {
+        whereMode = true;
+      } else if (a === '-l' || a === '--local-file') {
+        localFileMode = true;
+      } else if (a === '-P' && args[i + 1]) {
+        pager = args[++i].toLowerCase();
+      } else if (a.startsWith('--pager=')) {
+        pager = a.slice('--pager='.length).toLowerCase();
+      } else if (!a.startsWith('-')) {
+        positional.push(a);
+      } else {
+        for (const ch of a.slice(1)) {
+          if (ch === 'a') showAll = true;
+          else if (ch === 'f') whatisMode = true;
+          else if (ch === 'k') aproposMode = true;
+          else if (ch === 'w') whereMode = true;
+          else if (ch === 'l') localFileMode = true;
+          else return fail(`man: invalid option -- '${ch}'`);
+        }
+      }
+    }
+
+    if (positional.length === 0) {
+      return fail("What manual page do you want?\nFor example, try 'man man'.");
+    }
+
+    if (aproposMode) {
+      const matches = searchApropos(positional[0]);
+      if (matches.length === 0) return fail(`${positional[0]}: nothing appropriate.`);
+      return ok(
+        matches.map((m) => textLine(`${m.name} (${m.section})`.padEnd(20, ' ') + `- ${m.summary}`))
+      );
+    }
+
+    if (whatisMode) {
+      const out: TerminalLine[] = [];
+      let anyFound = false;
+      for (const topic of positional) {
+        const matches = findManEntries(topic);
+        if (matches.length === 0) {
+          out.push(textLine(`${topic}: nothing appropriate.`, 'error'));
+        } else {
+          anyFound = true;
+          for (const m of matches) {
+            out.push(textLine(`${m.name} (${m.section})`.padEnd(20, ' ') + `- ${m.summary}`));
+          }
+        }
+      }
+      return { tab, output: out, success: anyFound };
+    }
+
+    if (localFileMode || positional[0].includes('/')) {
+      const abs = normalizePath(positional[0], frame.cwd, home);
+      const node = resolveNode(machine.root, abs, true);
+      if (!node || node.type !== 'file') {
+        return fail(`man: ${positional[0]}: No such file or directory`);
+      }
+      if (whereMode) return ok([textLine(abs)]);
+      if (isOutputCaptured || tab.opencodeOpen || pager === 'cat') {
+        return ok(node.content.split('\n').map((l) => textLine(l)));
+      }
+      return {
+        tab: {
+          ...tab,
+          editor: {
+            mode: 'less',
+            filePath: abs,
+            title: `Manual page ${positional[0]}`,
+            content: node.content,
+            isNew: false,
+          },
+        },
+        output: [],
+        success: true,
+      };
+    }
+
+    let section: string | undefined;
+    let topics = positional;
+    if (positional.length >= 2 && /^[1-9]$/.test(positional[0])) {
+      section = positional[0];
+      topics = positional.slice(1);
+    }
+
+    const collectedEntries = [];
+    for (const topic of topics) {
+      const matches = findManEntries(topic, section);
+      if (matches.length === 0) {
+        return fail(
+          section
+            ? `No manual entry for ${topic} in section ${section}`
+            : `No manual entry for ${topic}`
+        );
+      }
+      if (showAll) collectedEntries.push(...matches);
+      else collectedEntries.push(matches[0]);
+    }
+
+    if (whereMode) {
+      return ok(
+        collectedEntries.map((e) =>
+          textLine(`/usr/share/man/man${e.section}/${e.name}.${e.section}.gz`)
+        )
+      );
+    }
+
+    const renderedText = collectedEntries.map((e) => formatManPageText(e)).join('\n\n');
+    if (isOutputCaptured || tab.opencodeOpen || pager === 'cat') {
+      return ok(renderedText.split('\n').map((l) => textLine(l)));
+    }
+
+    const first = collectedEntries[0];
+    const editor: EditorState = {
+      mode: 'less',
+      filePath: `/usr/share/man/man${first.section}/${first.name}.${first.section}`,
+      title: `Manual page ${first.name}(${first.section})`,
+      content: renderedText,
+      isNew: false,
+    };
+    return { tab: { ...tab, editor }, output: [], success: true };
+  }
+
+  if (cmd === 'help') {
     return ok([
       textLine('RelayShell Built-in Commands (Zero-Linux Browser Runtime)', 'accent', true),
       textLine(''),
@@ -2523,10 +2747,11 @@ function runSingleCommand(
       textLine('    ls, ls -a, ls -l, ls -al, ls-al, cd, pwd, du      Navigate & inspect files'),
       textLine('    cat, file, find (-size/-user/-group), tree        Find & identify data'),
       textLine('    grep, sort, uniq -u, strings, base64 -d, tr       Filter & decode text'),
+      textLine('    man <cmd>, whatis <cmd>, apropos <kw>             Manual pages & search'),
       textLine(''),
       textLine('  Permissions, Cron, Scripting & Editors:', 'default', true),
       textLine('    chmod, crontab -l, cron, bash, sh, echo, seq, nc  Automation & loops'),
-      textLine('    more, vi, vim, nano                               Pagers & editors (:e, :set shell=/bin/sh)'),
+      textLine('    more, less, vi, vim, nano                         Pagers & editors (:e, :set shell=/bin/sh)'),
       textLine(''),
       textLine('  Git Version Control:', 'default', true),
       textLine('    git clone, status, log, show, diff, branch, checkout, tag, add -f, commit, push'),
@@ -2571,6 +2796,7 @@ export const ALL_COMMANDS = [
   'seq',
   'nc',
   'more',
+  'less',
   'vi',
   'vim',
   'nano',
@@ -2596,6 +2822,9 @@ export const ALL_COMMANDS = [
   'clear',
   'exit',
   'help',
+  'man',
+  'whatis',
+  'apropos',
   'resetfs',
   'sudo',
   'apt',
@@ -2650,6 +2879,21 @@ export function autocompleteInput(
 
   const cmd = parts[0];
   const currentArg = endsWithSpace ? '' : parts[parts.length - 1];
+
+  if ((cmd === 'man' || cmd === 'whatis') && !currentArg.startsWith('-')) {
+    const manTopics = Array.from(
+      new Set([
+        ...MAN_ENTRIES.flatMap((e) => [e.name, ...(e.aliases || [])]),
+        ...ALL_COMMANDS,
+      ])
+    ).sort();
+    const matches = manTopics.filter((t) => t.startsWith(currentArg));
+    if (matches.length === 1) {
+      const prefix = endsWithSpace ? input : input.slice(0, input.length - currentArg.length);
+      return { completed: prefix + matches[0] + ' ', suggestions: [] };
+    }
+    if (matches.length > 1) return { completed: input, suggestions: matches };
+  }
 
   if ((cmd === 'ssh' || cmd === 'ssh-copy-id' || cmd === 'ping') && !currentArg.startsWith('-')) {
     const hostCandidates = [

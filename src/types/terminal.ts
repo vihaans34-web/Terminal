@@ -128,11 +128,12 @@ export type PendingInteraction =
     };
 
 export interface EditorState {
-  mode: 'nano' | 'vi' | 'more';
+  mode: 'nano' | 'vi' | 'more' | 'less';
   filePath: string;
   content: string;
   isNew: boolean;
   shellPath?: string;
+  title?: string;
 }
 
 export interface TerminalTab {
