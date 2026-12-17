@@ -7,12 +7,18 @@ export interface VfsBaseNode {
   owner: string;
   group: string;
   mtime: string; // e.g. 'Dec 16 13:04'
+  isDrive?: boolean;
+  driveId?: string;
+  driveMimeType?: string;
+  driveWebViewLink?: string;
 }
 
 export interface VfsFile extends VfsBaseNode {
   type: 'file';
   content: string;
   isBinary?: boolean;
+  driveSize?: number;
+  driveFetched?: boolean;
 }
 
 export interface VfsDirectory extends VfsBaseNode {
@@ -26,6 +32,19 @@ export interface VfsSymlink extends VfsBaseNode {
 }
 
 export type VfsNode = VfsFile | VfsDirectory | VfsSymlink;
+
+export type DriveConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'syncing'
+  | 'connected'
+  | 'expired'
+  | 'error';
+
+export interface DriveUserSummary {
+  email: string;
+  displayName: string;
+}
 
 export interface HostUserAccount {
   username: string;

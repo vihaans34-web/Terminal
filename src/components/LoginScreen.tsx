@@ -1,12 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import { sanitizeUnixName } from '../data/virtualSystems';
 import { UserProfile } from '../types/terminal';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface LoginScreenProps {
   savedProfiles: UserProfile[];
   initialUsername?: string;
   initialHostname?: string;
   onLogin: (username: string, hostname: string) => void;
+  onGoogleLogin: (preferredUsername: string, preferredHostname: string) => void;
+  googleConnecting?: boolean;
+  googleError?: string | null;
   onRemoveProfile: (username: string, hostname: string) => void;
 }
 
@@ -25,6 +29,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   initialUsername = '',
   initialHostname,
   onLogin,
+  onGoogleLogin,
+  googleConnecting = false,
+  googleError = null,
   onRemoveProfile,
 }) => {
   const defaultComputer = useMemo(
@@ -146,8 +153,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </button>
         </form>
 
+        <div className="mt-6 pt-5 border-t border-slate-800/80 space-y-3">
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-slate-300">
+              Google Drive
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Connect Google Drive to mount your Drive folders at{' '}
+              <code className="font-mono text-sky-300">~/drive</code> and view them with{' '}
+              <code className="font-mono text-slate-200">ls</code> and{' '}
+              <code className="font-mono text-slate-200">ls -al</code>.
+            </p>
+          </div>
+
+          {googleError && (
+            <p role="alert" className="text-xs text-rose-400">
+              {googleError}
+            </p>
+          )}
+
+          <GoogleSignInButton
+            onClick={() => onGoogleLogin(nameInput, computerInput)}
+            loading={googleConnecting}
+            label="Sign in with Google"
+          />
+        </div>
+
         {savedProfiles.length > 0 && (
-          <div className="mt-7 pt-5 border-t border-slate-800/80">
+          <div className="mt-6 pt-5 border-t border-slate-800/80">
             <div className="text-xs font-medium text-slate-400 mb-3">
               Recent sessions
             </div>

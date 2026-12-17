@@ -99,7 +99,7 @@ export function formatModeBits(node: VfsNode): string {
 }
 
 export function getNodeByteSize(node: VfsNode): number {
-  if (node.type === 'file') return node.content.length;
+  if (node.type === 'file') return node.driveSize ?? node.content.length;
   if (node.type === 'symlink') return node.target.length;
   return 4096;
 }
@@ -114,6 +114,58 @@ export function isExecutable(node: VfsNode): boolean {
   if (node.type !== 'file') return false;
   const lastThree = node.mode.slice(-3);
   return [...lastThree].some((d) => (parseInt(d, 8) & 1) !== 0);
+}
+
+export function canReadNode(
+  machine: HostMachine,
+  absPath: string,
+  node: VfsNode,
+  user: string
+): boolean {
+  if (user === 'root') return true;
+  if (absPath.startsWith('/etc/bandit_pass/') && node.owner !== user) {
+    return false;
+  }
+  const digits = node.mode.slice(-3).padStart(3, '0');
+  const ownerPerm = parseInt(digits[0], 8) || 0;
+  const groupPerm = parseInt(digits[1], 8) || 0;
+  const otherPerm = parseInt(digits[2], 8) || 0;
+  const userGroup = machine.users[user]?.group || user;
+
+  if (node.owner === user) return (ownerPerm & 4) !== 0;
+  if (node.group === userGroup) return (groupPerm & 4) !== 0;
+  return (otherPerm & 4) !== 0;
+}
+
+export function canTraversePath(
+  machine: HostMachine,
+  absPath: string,
+  user: string
+): boolean {
+  if (user === 'root' || absPath === '/') return true;
+  const parts = absPath.split('/').filter(Boolean);
+  let cur: VfsNode = machine.root;
+  const userGroup = machine.users[user]?.group || user;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (cur.type !== 'dir') return false;
+    const next: VfsNode | undefined = cur.children[parts[i]];
+    if (!next) return false;
+    if (next.type === 'dir') {
+      const digits = next.mode.slice(-3).padStart(3, '0');
+      const ownerPerm = parseInt(digits[0], 8) || 0;
+      const groupPerm = parseInt(digits[1], 8) || 0;
+      const otherPerm = parseInt(digits[2], 8) || 0;
+      const allowed =
+        next.owner === user
+          ? (ownerPerm & 1) !== 0
+          : next.group === userGroup
+          ? (groupPerm & 1) !== 0
+          : (otherPerm & 1) !== 0;
+      if (!allowed) return false;
+    }
+    cur = next;
+  }
+  return true;
 }
 
 export function formatDisplayPath(absPath: string, home: string): string {
@@ -133,9 +185,16 @@ export function getCurrentTimestamp(): string {
 }
 
 export function detectFileType(node: VfsNode): string {
-  if (node.type === 'dir') return 'directory';
+  if (node.type === 'dir') return node.isDrive ? 'directory (Google Drive)' : 'directory';
   if (node.type === 'symlink') return `symbolic link to ${node.target}`;
-  if (node.content.length === 0) return 'empty';
+  if (node.driveMimeType) {
+    if (node.driveMimeType === 'application/vnd.google-apps.document') return 'Google Docs document (UTF-8 export)';
+    if (node.driveMimeType === 'application/vnd.google-apps.spreadsheet') return 'Google Sheets spreadsheet (CSV export)';
+    if (node.driveMimeType === 'application/vnd.google-apps.presentation') return 'Google Slides presentation';
+    if (node.driveMimeType === 'application/pdf') return 'PDF document';
+    if (node.driveMimeType.startsWith('image/')) return `${node.driveMimeType} image data`;
+  }
+  if (node.content.length === 0) return node.isDrive ? 'Google Drive file (on-demand)' : 'empty';
   if (node.content.startsWith('\x1f\x8b')) return 'gzip compressed data';
   if (node.content.startsWith('BZh')) return 'bzip2 compressed data';
   if (node.content.includes('ustar')) return 'POSIX tar archive (GNU)';
@@ -232,8 +291,15 @@ export function buildLsListing(
   machine: HostMachine,
   absTargetPath: string,
   cwd: string,
-  options: LsOptions
+  options: LsOptions,
+  currentUser?: string
 ): { lines: TextSegment[][]; error?: string } {
+  if (currentUser && !canTraversePath(machine, absTargetPath, currentUser)) {
+    return {
+      lines: [],
+      error: `ls: cannot access '${absTargetPath}': Permission denied`,
+    };
+  }
   const rawNode = resolveNode(machine.root, absTargetPath, false);
   const resolvedNode = resolveNode(machine.root, absTargetPath, true);
 
@@ -251,6 +317,13 @@ export function buildLsListing(
     }
     return {
       lines: [formatLongEntry(rawNode.name, rawNode, options.human)],
+    };
+  }
+
+  if (currentUser && !canReadNode(machine, absTargetPath, resolvedNode, currentUser)) {
+    return {
+      lines: [],
+      error: `ls: cannot open directory '${absTargetPath}': Permission denied`,
     };
   }
 
@@ -369,6 +442,20 @@ function formatLongEntry(displayName: string, node: VfsNode, human: boolean): Te
   return segs;
 }
 
+export function isDriveNodePath(root: VfsDirectory, absPath: string): boolean {
+  const parts = absPath.split('/').filter(Boolean);
+  let cur: VfsNode = root;
+  if (cur.isDrive) return true;
+  for (const part of parts) {
+    if (cur.type !== 'dir') break;
+    const next: VfsNode | undefined = cur.children[part];
+    if (!next) break;
+    if (next.isDrive) return true;
+    cur = next;
+  }
+  return false;
+}
+
 export function writeFileAtPath(
   machine: HostMachine,
   absPath: string,
@@ -379,9 +466,15 @@ export function writeFileAtPath(
   mode = '0644'
 ): string | null {
   if (absPath === '/dev/null') return null;
+  if (isDriveNodePath(machine.root, absPath)) {
+    return `cannot modify '${absPath}': Read-only file system (Google Drive mounted read-only)`;
+  }
   const parentInfo = resolveParentDir(machine.root, absPath);
   if (!parentInfo) return `cannot create '${absPath}': No such file or directory`;
   const { parent, name } = parentInfo;
+  if (parent.isDrive) {
+    return `cannot modify '${absPath}': Read-only file system (Google Drive mounted read-only)`;
+  }
   if (!name || name === '/') return `cannot overwrite root directory`;
 
   const existing = parent.children[name];

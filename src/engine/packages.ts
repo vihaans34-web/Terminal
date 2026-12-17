@@ -103,10 +103,65 @@ export function installOpencodeToVfs(
     false,
     '0644'
   );
-  if (!resolveNode(machine.root, `${home}/.config/opencode/opencode.json`, true)) {
+  const configPath = `${home}/.config/opencode/opencode.json`;
+  const existingCfgNode = resolveNode(machine.root, configPath, true);
+  if (manager === 'curl') {
+    let parsedCfg: Record<string, unknown> = {};
+    if (existingCfgNode && existingCfgNode.type === 'file') {
+      try {
+        const parsed = JSON.parse(existingCfgNode.content);
+        if (parsed && typeof parsed === 'object') {
+          parsedCfg = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore invalid existing JSON and rewrite cleanly
+      }
+    }
+    const existingProvider =
+      parsedCfg.provider && typeof parsedCfg.provider === 'object'
+        ? (parsedCfg.provider as Record<string, unknown>)
+        : {};
+    const existingOpencodeProv =
+      existingProvider.opencode && typeof existingProvider.opencode === 'object'
+        ? (existingProvider.opencode as Record<string, unknown>)
+        : {};
+    const existingModels =
+      existingOpencodeProv.models && typeof existingOpencodeProv.models === 'object'
+        ? (existingOpencodeProv.models as Record<string, unknown>)
+        : {};
+
+    const nextConfig = {
+      $schema: 'https://opencode.ai/config.json',
+      theme: 'dark',
+      autoupdate: true,
+      ...parsedCfg,
+      model: 'opencode/big-pickle',
+      provider: {
+        ...existingProvider,
+        opencode: {
+          ...existingOpencodeProv,
+          models: {
+            ...existingModels,
+            'big-pickle': {
+              name: 'Big Pickle',
+            },
+          },
+        },
+      },
+    };
     writeFileAtPath(
       machine,
-      `${home}/.config/opencode/opencode.json`,
+      configPath,
+      JSON.stringify(nextConfig, null, 2) + '\n',
+      user,
+      group,
+      false,
+      '0644'
+    );
+  } else if (!existingCfgNode) {
+    writeFileAtPath(
+      machine,
+      configPath,
       '{\n  "$schema": "https://opencode.ai/config.json",\n  "theme": "dark",\n  "autoupdate": true\n}\n',
       user,
       group,
@@ -572,9 +627,42 @@ export function runOpencodeCli(
   }
 
   if (args[0] === 'models') {
+    const cfgNode = resolveNode(machine.root, `${home}/.config/opencode/opencode.json`, true);
+    let configuredModel = 'local/workspace-inspector';
+    let hasBigPickle = false;
+    if (cfgNode && cfgNode.type === 'file') {
+      try {
+        const parsed = JSON.parse(cfgNode.content) as {
+          model?: string;
+          provider?: { opencode?: { models?: Record<string, unknown> } };
+        };
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          configuredModel = parsed.model.trim();
+        }
+        if (parsed.provider?.opencode?.models?.['big-pickle'] || configuredModel === 'opencode/big-pickle') {
+          hasBigPickle = true;
+        }
+      } catch {
+        // Ignore parse errors
+      }
+    }
+    const modelIds = [
+      ...(hasBigPickle || configuredModel === 'opencode/big-pickle' ? ['opencode/big-pickle'] : []),
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-4.1',
+      'google/gemini-2.5-pro',
+      'local/workspace-inspector',
+    ];
     return {
       lines: [
-        line('local/workspace-inspector (default)', 'success'),
+        ...modelIds.map((id) =>
+          line(
+            `${id === configuredModel ? '* ' : '  '}${id}${
+              id === 'opencode/big-pickle' ? ' (Big Pickle)' : ''
+            }${id === configuredModel ? ' [default]' : ''}`,
+            id === configuredModel ? 'success' : 'default'
+          )
+        ),
         line('config: ~/.config/opencode/opencode.json', 'muted'),
       ],
       success: true,

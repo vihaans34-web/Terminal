@@ -1,13 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { HostMachine, SegmentTone, TerminalTab } from '../types/terminal';
+import {
+  DriveConnectionStatus,
+  DriveUserSummary,
+  HostMachine,
+  SegmentTone,
+  TerminalTab,
+} from '../types/terminal';
 import { autocompleteInput, buildPromptSegments, getActiveFrame } from '../engine/shell';
 import { BlenderViewport } from './BlenderViewport';
 import { OpencodeViewport } from './OpencodeViewport';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface TerminalViewportProps {
   tabs: TerminalTab[];
   activeTabId: string;
   machines: Record<string, HostMachine>;
+  driveStatus: DriveConnectionStatus;
+  driveUser: DriveUserSummary | null;
+  driveStats: { fileCount: number; folderCount: number } | null;
+  driveError: string | null;
+  drivePromptOpen: boolean;
+  onConnectDrive: () => void;
+  onSyncDrive: () => void;
+  onDisconnectDrive: () => void;
+  onDismissDrivePrompt: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCreateTab: () => void;
@@ -76,6 +92,15 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   tabs,
   activeTabId,
   machines,
+  driveStatus,
+  driveUser,
+  driveStats,
+  driveError,
+  drivePromptOpen,
+  onConnectDrive,
+  onSyncDrive,
+  onDisconnectDrive,
+  onDismissDrivePrompt,
   onSelectTab,
   onCloseTab,
   onCreateTab,
@@ -669,6 +694,41 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
+          {driveStatus === 'connected' ? (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-emerald-400 whitespace-nowrap">
+                Drive: {driveUser?.email || 'connected'}
+                {driveStats ? ` (${driveStats.folderCount + driveStats.fileCount})` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={onSyncDrive}
+                title="Refresh Google Drive files in ~/drive"
+                className="text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Sync
+              </button>
+              <button
+                type="button"
+                onClick={onDisconnectDrive}
+                title="Disconnect Google Drive"
+                className="text-slate-500 hover:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Disconnect
+              </button>
+            </div>
+          ) : driveStatus === 'connecting' || driveStatus === 'syncing' ? (
+            <span className="text-amber-300 text-xs whitespace-nowrap">
+              {driveStatus === 'connecting' ? 'Connecting Drive...' : 'Syncing Drive...'}
+            </span>
+          ) : (
+            <GoogleSignInButton
+              compact
+              onClick={onConnectDrive}
+              label={driveStatus === 'expired' ? 'Reconnect Google' : 'Sign in with Google'}
+            />
+          )}
+          <span className="text-slate-700 select-none" aria-hidden="true">·</span>
           <button
             type="button"
             onClick={onNewSession}
@@ -695,6 +755,38 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           </button>
         </div>
       </div>
+
+      {(drivePromptOpen || driveError || driveStatus === 'expired') &&
+        driveStatus !== 'connected' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#121824] border-b border-slate-800 text-xs shrink-0">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-slate-200 font-medium">
+                {driveStatus === 'expired'
+                  ? 'Google Drive session expired'
+                  : 'Connect Google Drive to ~/drive'}
+              </div>
+              <div className={driveError ? 'text-rose-300' : 'text-slate-400'}>
+                {driveError ||
+                  'Sign in with Google to browse your real Google Drive folders and files with ls, ls -al, cd, and cat.'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <GoogleSignInButton
+                compact
+                onClick={onConnectDrive}
+                loading={driveStatus === 'connecting' || driveStatus === 'syncing'}
+                label="Sign in with Google"
+              />
+              <button
+                type="button"
+                onClick={onDismissDrivePrompt}
+                className="px-2 py-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Blender 3D Viewport, OpenCode TUI, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}
       {activeTab.blenderOpen ? (

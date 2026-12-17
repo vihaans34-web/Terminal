@@ -1,14 +1,39 @@
-import { useEffect, useState } from 'react';
-import { createInitialMachines, provisionLocalAccount } from './data/virtualSystems';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  createInitialMachines,
+  provisionLocalAccount,
+  sanitizeUnixName,
+} from './data/virtualSystems';
+import {
+  DriveRuntimeContext,
   executeShellInput,
+  findUnfetchedDriveFilesInCommand,
   getActiveFrame,
   textLine,
 } from './engine/shell';
 import { cloneMachineMap, normalizePath, resolveNode, writeFileAtPath } from './engine/vfs';
-import { HostMachine, TerminalTab, UserProfile } from './types/terminal';
+import {
+  DriveConnectionStatus,
+  DriveUserSummary,
+  HostMachine,
+  TerminalTab,
+  UserProfile,
+  VfsDirectory,
+} from './types/terminal';
 import { LoginScreen } from './components/LoginScreen';
 import { TerminalViewport } from './components/TerminalViewport';
+import {
+  clearAccessToken,
+  getAccessToken,
+  googleSignIn,
+  googleSignOut,
+  initAuth,
+} from './services/googleAuth';
+import {
+  DriveUnauthorizedError,
+  fetchDriveFileContent,
+  syncGoogleDriveTree,
+} from './services/googleDrive';
 
 const STORAGE_KEY_MACHINES = 'relayterm_virtual_machines_v3';
 const STORAGE_KEY_SESSION = 'terminal_session_v1';
@@ -38,6 +63,47 @@ function clearDraftStorage() {
     localStorage.removeItem(STORAGE_KEY_EDITOR_DRAFTS);
   } catch {
     // Ignore storage errors
+  }
+}
+
+function clearDriveChildrenOnMachine(machine: HostMachine): void {
+  const clearMount = (dirNode: VfsDirectory | undefined) => {
+    if (!dirNode || dirNode.type !== 'dir') return;
+    const driveNode = dirNode.children.drive;
+    if (driveNode && driveNode.type === 'dir') {
+      driveNode.children = {};
+      driveNode.isDrive = true;
+    }
+  };
+
+  clearMount(machine.root.children.root as VfsDirectory | undefined);
+  const homeParent = machine.root.children.home;
+  if (homeParent && homeParent.type === 'dir') {
+    for (const child of Object.values(homeParent.children)) {
+      if (child.type === 'dir') {
+        clearMount(child);
+      }
+    }
+  }
+}
+
+function stripDriveFromMachines(machines: Record<string, HostMachine>): Record<string, HostMachine> {
+  const cloned = cloneMachineMap(machines);
+  if (cloned.local) {
+    clearDriveChildrenOnMachine(cloned.local);
+  }
+  return cloned;
+}
+
+function mountDriveTreeOnMachine(
+  machine: HostMachine,
+  driveRoot: VfsDirectory,
+  username: string
+): void {
+  const homePath = username === 'root' ? '/root' : `/home/${username}`;
+  const homeNode = resolveNode(machine.root, homePath, true);
+  if (homeNode && homeNode.type === 'dir') {
+    homeNode.children.drive = driveRoot;
   }
 }
 
@@ -81,10 +147,11 @@ function loadSavedMachines(): Record<string, HostMachine> {
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, HostMachine>;
       if (parsed && parsed.local && parsed['bandit.labs.overthewire.org']) {
-        if (parsed['bandit.labs.overthewire.org'].role !== 'OverTheWire Bandit Lab (Hardened)') {
+        if (parsed['bandit.labs.overthewire.org'].role !== 'OverTheWire Bandit Lab (Hardened v2)') {
           parsed['bandit.labs.overthewire.org'] =
             createInitialMachines()['bandit.labs.overthewire.org'];
         }
+        clearDriveChildrenOnMachine(parsed.local);
         return parsed;
       }
     }
@@ -218,9 +285,43 @@ export default function App() {
   const [tabs, setTabs] = useState<TerminalTab[]>(initialSession.tabs);
   const [activeTabId, setActiveTabId] = useState<string>(initialSession.activeTabId);
 
+  // Google Drive integration state (OAuth token strictly in-memory via googleAuth.ts)
+  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [driveStatus, setDriveStatus] = useState<DriveConnectionStatus>('disconnected');
+  const [driveUser, setDriveUser] = useState<DriveUserSummary | null>(null);
+  const [driveStats, setDriveStats] = useState<{ fileCount: number; folderCount: number } | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [drivePromptOpen, setDrivePromptOpen] = useState(false);
+
+  const machinesRef = useRef(machines);
+  machinesRef.current = machines;
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (firebaseUser) => {
+        setDriveUser({
+          email: firebaseUser.email || '',
+          displayName: firebaseUser.displayName || firebaseUser.email || 'Google User',
+        });
+        setIsCheckingAuth(false);
+      },
+      () => {
+        setDriveUser(null);
+        setDriveStats(null);
+        setDriveStatus((prev) => (prev === 'expired' ? 'expired' : 'disconnected'));
+        setMachines((prev) => stripDriveFromMachines(prev));
+        setIsCheckingAuth(false);
+      }
+    );
+    return unsubscribe;
+  }, []);
+
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY_MACHINES, JSON.stringify(machines));
+      // Never persist Google Drive contents in localStorage
+      localStorage.setItem(STORAGE_KEY_MACHINES, JSON.stringify(stripDriveFromMachines(machines)));
     } catch {
       // Ignore quota errors
     }
@@ -252,8 +353,44 @@ export default function App() {
     }
   }, [tabs, activeTabId, profile?.loggedIn]);
 
-  const handleLogin = (rawUsername: string, rawHostname: string) => {
-    const cloned = cloneMachineMap(machines);
+  const performDriveSync = useCallback(
+    async (accessToken: string, ownerUsername: string) => {
+      setDriveStatus('syncing');
+      setDriveError(null);
+      try {
+        const result = await syncGoogleDriveTree(accessToken, ownerUsername, 'drive');
+        setMachines((prev) => {
+          const cloned = cloneMachineMap(prev);
+          mountDriveTreeOnMachine(cloned.local, result.driveRoot, ownerUsername);
+          return cloned;
+        });
+        setDriveStats({ fileCount: result.fileCount, folderCount: result.folderCount });
+        setDriveStatus('connected');
+        setDrivePromptOpen(false);
+        return result;
+      } catch (err) {
+        if (err instanceof DriveUnauthorizedError) {
+          clearAccessToken();
+          setMachines((prev) => stripDriveFromMachines(prev));
+          setDriveStats(null);
+          setDriveStatus('expired');
+          setDriveError(err.message);
+          setDrivePromptOpen(true);
+        } else {
+          setDriveStatus('error');
+          setDriveError(
+            err instanceof Error ? err.message : 'Unable to sync Google Drive files.'
+          );
+          setDrivePromptOpen(true);
+        }
+        return null;
+      }
+    },
+    []
+  );
+
+  const handleLogin = (rawUsername: string, rawHostname: string): { username: string; hostname: string } => {
+    const cloned = cloneMachineMap(machinesRef.current);
     const { username, hostname } = provisionLocalAccount(cloned.local, rawUsername, rawHostname);
     const nextProfile: UserProfile = {
       username,
@@ -275,6 +412,101 @@ export default function App() {
     });
     setTabs([freshTab]);
     setActiveTabId(freshTab.id);
+    return { username, hostname };
+  };
+
+  const handleConnectDrive = async (preferredUsername?: string, preferredHostname?: string, startSessionIfLoggedOut = false) => {
+    setDriveStatus('connecting');
+    setDriveError(null);
+    try {
+      const { user, accessToken } = await googleSignIn();
+      setDriveUser({
+        email: user.email || '',
+        displayName: user.displayName || user.email || 'Google User',
+      });
+
+      let targetUsername = profileRef.current?.username || 'user';
+      if (startSessionIfLoggedOut || !profileRef.current?.loggedIn) {
+        const derivedUser =
+          sanitizeUnixName(preferredUsername || '', '') ||
+          sanitizeUnixName((user.email || '').split('@')[0] || '', '') ||
+          sanitizeUnixName(user.displayName || '', '') ||
+          'user';
+        const derivedHost = sanitizeUnixName(preferredHostname || '', 'computer');
+        const logged = handleLogin(derivedUser, derivedHost);
+        targetUsername = logged.username;
+      }
+
+      const syncResult = await performDriveSync(accessToken, targetUsername);
+      if (syncResult) {
+        setTabs((prev) =>
+          prev.map((t, idx) =>
+            idx === 0 || t.id === activeTabId
+              ? {
+                  ...t,
+                  lines: [
+                    ...t.lines,
+                    textLine(
+                      `Google Drive connected (${user.email || 'account'}) — mounted ${syncResult.folderCount} folders and ${syncResult.fileCount} files at ~/drive`,
+                      'success'
+                    ),
+                  ],
+                }
+              : t
+          )
+        );
+      }
+    } catch (err) {
+      setDriveStatus('error');
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Google sign-in was cancelled or blocked. Please allow pop-ups and try again.';
+      setDriveError(msg);
+      if (profileRef.current?.loggedIn) {
+        setDrivePromptOpen(true);
+      }
+    }
+  };
+
+  const handleSyncDrive = async () => {
+    const token = getAccessToken();
+    if (!token) {
+      setDriveStatus('expired');
+      setDriveError('Google Drive session expired. Please sign in with Google again.');
+      setDrivePromptOpen(true);
+      return;
+    }
+    const owner = profileRef.current?.username || machinesRef.current.local.defaultUser || 'user';
+    const res = await performDriveSync(token, owner);
+    if (res) {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTabId
+            ? {
+                ...t,
+                lines: [
+                  ...t.lines,
+                  textLine(
+                    `Google Drive synced: ${res.folderCount} folders, ${res.fileCount} files at ~/drive`,
+                    'success'
+                  ),
+                ],
+              }
+            : t
+        )
+      );
+    }
+  };
+
+  const handleDisconnectDrive = async () => {
+    await googleSignOut();
+    setMachines((prev) => stripDriveFromMachines(prev));
+    setDriveUser(null);
+    setDriveStats(null);
+    setDriveError(null);
+    setDriveStatus('disconnected');
+    setDrivePromptOpen(false);
   };
 
   const handleRemoveSavedProfile = (username: string, hostname: string) => {
@@ -290,6 +522,12 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    clearAccessToken();
+    setMachines((prev) => stripDriveFromMachines(prev));
+    setDriveStats(null);
+    setDriveStatus('disconnected');
+    setDriveError(null);
+    setDrivePromptOpen(false);
     setProfile((prev) =>
       prev ? { ...prev, loggedIn: false } : null
     );
@@ -304,11 +542,91 @@ export default function App() {
     setActiveTabId(freshTab.id);
   };
 
-  const handleExecuteCommand = (tabId: string, rawInput: string) => {
+  const handleExecuteCommand = async (tabId: string, rawInput: string) => {
     const targetTab = tabs.find((t) => t.id === tabId);
     if (!targetTab) return;
 
-    const outcome = executeShellInput(rawInput, { machines, tab: targetTab });
+    let activeMachines = machinesRef.current;
+
+    // On-demand fetch for unread Google Drive files targeted by cat/head/tail/grep/less/cp
+    const unfetchedPaths = findUnfetchedDriveFilesInCommand(rawInput, activeMachines, targetTab);
+    if (unfetchedPaths.length > 0) {
+      const token = getAccessToken();
+      if (!token) {
+        setDriveStatus('expired');
+        setDriveError('Please sign in with Google to read file contents from ~/drive.');
+        setDrivePromptOpen(true);
+      } else {
+        try {
+          const cloned = cloneMachineMap(activeMachines);
+          const localMachine = cloned.local;
+          await Promise.all(
+            unfetchedPaths.slice(0, 10).map(async (absPath) => {
+              const node = resolveNode(localMachine.root, absPath, true);
+              if (!node || node.type !== 'file') return;
+              const fetched = await fetchDriveFileContent(token, node);
+              node.content = fetched.content;
+              node.isBinary = fetched.isBinary;
+              node.driveSize = fetched.driveSize;
+              node.driveFetched = true;
+            })
+          );
+          activeMachines = cloned;
+          setMachines(cloned);
+        } catch (err) {
+          if (err instanceof DriveUnauthorizedError) {
+            clearAccessToken();
+            setMachines((prev) => stripDriveFromMachines(prev));
+            setDriveStats(null);
+            setDriveStatus('expired');
+            setDriveError(err.message);
+            setDrivePromptOpen(true);
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.id === tabId
+                  ? {
+                      ...t,
+                      lines: [...t.lines, textLine(`drive: ${err.message}`, 'error')],
+                    }
+                  : t
+              )
+            );
+            return;
+          }
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === tabId
+                ? {
+                    ...t,
+                    lines: [
+                      ...t.lines,
+                      textLine(
+                        `drive: ${err instanceof Error ? err.message : 'Failed to fetch Drive file.'}`,
+                        'error'
+                      ),
+                    ],
+                  }
+                : t
+            )
+          );
+          return;
+        }
+      }
+    }
+
+    const driveContext: DriveRuntimeContext = {
+      status: driveStatus,
+      email: driveUser?.email,
+      fileCount: driveStats?.fileCount,
+      folderCount: driveStats?.folderCount,
+    };
+
+    const outcome = executeShellInput(rawInput, {
+      machines: activeMachines,
+      tab: targetTab,
+      driveContext,
+    });
+
     if (outcome.shouldLogout) {
       handleLogout();
       return;
@@ -337,6 +655,14 @@ export default function App() {
 
     setMachines(outcome.machines);
     setTabs((prev) => prev.map((t) => (t.id === tabId ? outcome.tab : t)));
+
+    if (outcome.shouldSyncDrive) {
+      void handleSyncDrive();
+    } else if (outcome.shouldConnectDrive) {
+      setDrivePromptOpen(true);
+    } else if (outcome.shouldDisconnectDrive) {
+      void handleDisconnectDrive();
+    }
   };
 
   const handleAbortInteraction = (tabId: string) => {
@@ -520,6 +846,14 @@ export default function App() {
     }));
   };
 
+  if (isCheckingAuth && !profile?.loggedIn) {
+    return (
+      <main className="min-h-screen w-screen bg-[#0A0D12] text-slate-400 flex items-center justify-center p-6 font-mono text-sm">
+        Checking session...
+      </main>
+    );
+  }
+
   if (!profile?.loggedIn) {
     return (
       <LoginScreen
@@ -527,6 +861,9 @@ export default function App() {
         initialUsername={profile?.username || ''}
         initialHostname={profile?.hostname}
         onLogin={handleLogin}
+        onGoogleLogin={(u, h) => void handleConnectDrive(u, h, true)}
+        googleConnecting={driveStatus === 'connecting' || driveStatus === 'syncing'}
+        googleError={driveError}
         onRemoveProfile={handleRemoveSavedProfile}
       />
     );
@@ -538,12 +875,24 @@ export default function App() {
         tabs={tabs}
         activeTabId={activeTabId}
         machines={machines}
+        driveStatus={driveStatus}
+        driveUser={driveUser}
+        driveStats={driveStats}
+        driveError={driveError}
+        drivePromptOpen={drivePromptOpen}
+        onConnectDrive={() => void handleConnectDrive(undefined, undefined, false)}
+        onSyncDrive={() => void handleSyncDrive()}
+        onDisconnectDrive={() => void handleDisconnectDrive()}
+        onDismissDrivePrompt={() => {
+          setDrivePromptOpen(false);
+          setDriveError(null);
+        }}
         onSelectTab={setActiveTabId}
         onCloseTab={handleCloseTab}
         onCreateTab={handleCreateTab}
         onNewSession={handleNewSession}
         onLogout={handleLogout}
-        onExecuteCommand={handleExecuteCommand}
+        onExecuteCommand={(tabId, rawInput) => void handleExecuteCommand(tabId, rawInput)}
         onAbortInteraction={handleAbortInteraction}
         onClearTab={handleClearTab}
         onSaveEditor={handleSaveEditor}

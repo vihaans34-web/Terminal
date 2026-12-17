@@ -1,4 +1,5 @@
 import {
+  DriveConnectionStatus,
   EditorState,
   HostMachine,
   PendingInteraction,
@@ -34,6 +35,8 @@ import {
   buildLsListing,
   buildTreeLines,
   calculateDuBytes,
+  canReadNode,
+  canTraversePath,
   cloneMachineMap,
   detectFileType,
   expandGlobToken,
@@ -42,6 +45,7 @@ import {
   formatHumanSize,
   getCurrentTimestamp,
   getNodeByteSize,
+  isDriveNodePath,
   isExecutable,
   LsOptions,
   normalizePath,
@@ -60,9 +64,17 @@ export function textLine(text: string, tone: TextSegment['tone'] = 'default', bo
   return makeLine([{ text, tone, bold }]);
 }
 
+export interface DriveRuntimeContext {
+  status: DriveConnectionStatus;
+  email?: string;
+  fileCount?: number;
+  folderCount?: number;
+}
+
 export interface ExecutionContext {
   machines: Record<string, HostMachine>;
   tab: TerminalTab;
+  driveContext?: DriveRuntimeContext;
 }
 
 export interface ExecutionOutcome {
@@ -71,6 +83,9 @@ export interface ExecutionOutcome {
   shouldResetWorld?: boolean;
   shouldLogout?: boolean;
   shouldCloseTab?: boolean;
+  shouldSyncDrive?: boolean;
+  shouldConnectDrive?: boolean;
+  shouldDisconnectDrive?: boolean;
 }
 
 export function getActiveFrame(tab: TerminalTab): SshFrame {
@@ -805,17 +820,20 @@ export function executeShellInput(
       tab.lines.push(textLine('Escaped uppershell to /bin/sh.', 'success'));
       return { machines, tab };
     }
-    const upperRes = runShellStatement(trimmed.toUpperCase(), machines, tab);
+    const upperRes = runShellStatement(trimmed.toUpperCase(), machines, tab, context.driveContext);
     return {
       machines,
       tab: upperRes.tab,
       shouldResetWorld: upperRes.shouldResetWorld,
       shouldLogout: upperRes.shouldLogout,
       shouldCloseTab: upperRes.shouldCloseTab,
+      shouldSyncDrive: upperRes.shouldSyncDrive,
+      shouldConnectDrive: upperRes.shouldConnectDrive,
+      shouldDisconnectDrive: upperRes.shouldDisconnectDrive,
     };
   }
 
-  const res = runShellStatement(trimmed, machines, tab);
+  const res = runShellStatement(trimmed, machines, tab, context.driveContext);
   runBandit24CronSpool(machines, res.tab);
   return {
     machines,
@@ -823,6 +841,9 @@ export function executeShellInput(
     shouldResetWorld: res.shouldResetWorld,
     shouldLogout: res.shouldLogout,
     shouldCloseTab: res.shouldCloseTab,
+    shouldSyncDrive: res.shouldSyncDrive,
+    shouldConnectDrive: res.shouldConnectDrive,
+    shouldDisconnectDrive: res.shouldDisconnectDrive,
   };
 }
 
@@ -882,12 +903,16 @@ function splitLogicalOperators(segment: string): Array<{ op: 'start' | '&&' | '|
 function runShellStatement(
   rawStatement: string,
   machines: Record<string, HostMachine>,
-  tab: TerminalTab
+  tab: TerminalTab,
+  driveContext?: DriveRuntimeContext
 ): {
   tab: TerminalTab;
   shouldResetWorld?: boolean;
   shouldLogout?: boolean;
   shouldCloseTab?: boolean;
+  shouldSyncDrive?: boolean;
+  shouldConnectDrive?: boolean;
+  shouldDisconnectDrive?: boolean;
 } {
   const strippedComment = rawStatement.trim();
   if (!strippedComment || strippedComment.startsWith('#')) {
@@ -913,7 +938,7 @@ function runShellStatement(
       const nextEnv = { ...frame.env, [varName]: val };
       const tempFrame = { ...frame, env: nextEnv };
       const tempTab: TerminalTab = { ...tab, stack: [...tab.stack.slice(0, -1), tempFrame], lines: [] };
-      const pipeRes = executePipeline(bodyCmd.trim(), machines, tempTab, true);
+      const pipeRes = executePipeline(bodyCmd.trim(), machines, tempTab, true, null, driveContext);
       collectedOutput.push(...pipeRes.collected);
     }
 
@@ -921,7 +946,7 @@ function runShellStatement(
       const stdinText = collectedOutput
         .map((l) => l.segments.map((s) => s.text).join(''))
         .join('\n');
-      const finalRes = executePipeline(postPipe.trim(), machines, tab, false, stdinText);
+      const finalRes = executePipeline(postPipe.trim(), machines, tab, false, stdinText, driveContext);
       tab = finalRes.tab;
     } else {
       tab.lines.push(...collectedOutput.slice(0, 200));
@@ -934,6 +959,10 @@ function runShellStatement(
     return { tab };
   }
 
+  let shouldSyncDrive = false;
+  let shouldConnectDrive = false;
+  let shouldDisconnectDrive = false;
+
   const semiSegments = splitUnquoted(statement, ';');
   for (const seg of semiSegments) {
     const chain = splitLogicalOperators(seg.trim());
@@ -941,15 +970,21 @@ function runShellStatement(
     for (const node of chain) {
       if (node.op === '&&' && !prevSuccess) continue;
       if (node.op === '||' && prevSuccess) continue;
-      const result = executePipeline(node.cmd, machines, tab, false, null);
+      const result = executePipeline(node.cmd, machines, tab, false, null, driveContext);
       tab = { ...result.tab, lastExitCode: result.success ? 0 : 1 };
       prevSuccess = result.success;
+      if (result.shouldSyncDrive) shouldSyncDrive = true;
+      if (result.shouldConnectDrive) shouldConnectDrive = true;
+      if (result.shouldDisconnectDrive) shouldDisconnectDrive = true;
       if (result.shouldResetWorld || result.shouldLogout || result.shouldCloseTab) {
         return {
           tab,
           shouldResetWorld: result.shouldResetWorld,
           shouldLogout: result.shouldLogout,
           shouldCloseTab: result.shouldCloseTab,
+          shouldSyncDrive,
+          shouldConnectDrive,
+          shouldDisconnectDrive,
         };
       }
       if (tab.pendingInteraction || tab.editor) {
@@ -959,7 +994,7 @@ function runShellStatement(
     if (tab.pendingInteraction || tab.editor) break;
   }
 
-  return { tab };
+  return { tab, shouldSyncDrive, shouldConnectDrive, shouldDisconnectDrive };
 }
 
 function executePipeline(
@@ -967,13 +1002,17 @@ function executePipeline(
   machines: Record<string, HostMachine>,
   tab: TerminalTab,
   collectOnly = false,
-  initialStdin: string | null = null
+  initialStdin: string | null = null,
+  driveContext?: DriveRuntimeContext
 ): {
   tab: TerminalTab;
   success: boolean;
   shouldResetWorld?: boolean;
   shouldLogout?: boolean;
   shouldCloseTab?: boolean;
+  shouldSyncDrive?: boolean;
+  shouldConnectDrive?: boolean;
+  shouldDisconnectDrive?: boolean;
   collected: TerminalLine[];
 } {
   const stages = splitUnquoted(pipelineStr, '|').map((s) => s.trim()).filter(Boolean);
@@ -982,6 +1021,9 @@ function executePipeline(
   let stdinText: string | null = initialStdin;
   let lastLines: TerminalLine[] = [];
   let success = true;
+  let shouldSyncDrive = false;
+  let shouldConnectDrive = false;
+  let shouldDisconnectDrive = false;
 
   for (let i = 0; i < stages.length; i++) {
     const isLast = i === stages.length - 1;
@@ -1129,7 +1171,15 @@ function executePipeline(
         : tab;
 
     const isOutputCaptured = !isLast || Boolean(redirectPath) || collectOnly;
-    const outcome = runSingleCommand(cmd, args, stdinText, machines, execTab, isOutputCaptured);
+    const outcome = runSingleCommand(
+      cmd,
+      args,
+      stdinText,
+      machines,
+      execTab,
+      isOutputCaptured,
+      driveContext
+    );
     tab =
       Object.keys(tempEnv).length > 0
         ? {
@@ -1140,6 +1190,9 @@ function executePipeline(
           }
         : outcome.tab;
     success = outcome.success;
+    if (outcome.shouldSyncDrive) shouldSyncDrive = true;
+    if (outcome.shouldConnectDrive) shouldConnectDrive = true;
+    if (outcome.shouldDisconnectDrive) shouldDisconnectDrive = true;
 
     if (outcome.shouldResetWorld || outcome.shouldLogout || outcome.shouldCloseTab) {
       return {
@@ -1148,6 +1201,9 @@ function executePipeline(
         shouldResetWorld: outcome.shouldResetWorld,
         shouldLogout: outcome.shouldLogout,
         shouldCloseTab: outcome.shouldCloseTab,
+        shouldSyncDrive,
+        shouldConnectDrive,
+        shouldDisconnectDrive,
         collected: [],
       };
     }
@@ -1161,7 +1217,14 @@ function executePipeline(
 
     if (tab.pendingInteraction || tab.editor) {
       if (!collectOnly) tab.lines.push(...outcome.output);
-      return { tab, success, collected: outcome.output };
+      return {
+        tab,
+        success,
+        shouldSyncDrive,
+        shouldConnectDrive,
+        shouldDisconnectDrive,
+        collected: outcome.output,
+      };
     }
 
     const filteredOutput = suppressStderr
@@ -1183,7 +1246,14 @@ function executePipeline(
       );
       if (err) {
         if (!collectOnly) tab.lines.push(textLine(`zsh: ${err}`, 'error'));
-        return { tab, success: false, collected: [] };
+        return {
+          tab,
+          success: false,
+          shouldSyncDrive,
+          shouldConnectDrive,
+          shouldDisconnectDrive,
+          collected: [],
+        };
       }
       lastLines = [];
     } else if (!isLast) {
@@ -1199,7 +1269,14 @@ function executePipeline(
   if (!collectOnly) {
     tab.lines.push(...lastLines);
   }
-  return { tab, success, collected: lastLines };
+  return {
+    tab,
+    success,
+    shouldSyncDrive,
+    shouldConnectDrive,
+    shouldDisconnectDrive,
+    collected: lastLines,
+  };
 }
 
 function expandTrSet(spec: string): string[] {
@@ -1253,6 +1330,9 @@ interface SingleCommandOutcome {
   shouldResetWorld?: boolean;
   shouldLogout?: boolean;
   shouldCloseTab?: boolean;
+  shouldSyncDrive?: boolean;
+  shouldConnectDrive?: boolean;
+  shouldDisconnectDrive?: boolean;
 }
 
 function runSingleCommand(
@@ -1261,7 +1341,8 @@ function runSingleCommand(
   stdin: string | null,
   machines: Record<string, HostMachine>,
   tab: TerminalTab,
-  isOutputCaptured = false
+  isOutputCaptured = false,
+  driveContext?: DriveRuntimeContext
 ): SingleCommandOutcome {
   const frame = getActiveFrame(tab);
   const machine = machines[frame.machineId];
@@ -1290,9 +1371,15 @@ function runSingleCommand(
     const collected: string[] = [];
     for (const f of fileArgs) {
       const abs = normalizePath(f, frame.cwd, home);
+      if (!canTraversePath(machine, abs, frame.user)) {
+        return { error: `${cmdName}: ${f}: Permission denied` };
+      }
       const node = resolveNode(machine.root, abs, true);
       if (!node) return { error: `${cmdName}: ${f}: No such file or directory` };
       if (node.type === 'dir') return { error: `${cmdName}: ${f}: Is a directory` };
+      if (!canReadNode(machine, abs, node, frame.user)) {
+        return { error: `${cmdName}: ${f}: Permission denied` };
+      }
       if (node.type === 'file') {
         const split = node.content.endsWith('\n')
           ? node.content.slice(0, -1).split('\n')
@@ -1326,17 +1413,111 @@ function runSingleCommand(
     }
     if (targets.length === 0) targets.push('.');
 
+    const driveMountPath = `${home}/drive`;
     const out: TerminalLine[] = [];
+    let touchedDisconnectedDrive = false;
+
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
       const absTarget = normalizePath(target, frame.cwd, home);
+      if (
+        frame.machineId === 'local' &&
+        (!driveContext || driveContext.status !== 'connected') &&
+        (absTarget === driveMountPath || absTarget.startsWith(driveMountPath + '/'))
+      ) {
+        touchedDisconnectedDrive = true;
+      }
       if (targets.length > 1) out.push(textLine(`${target}:`, 'accent', true));
-      const res = buildLsListing(machine, absTarget, frame.cwd, opts);
+      const res = buildLsListing(machine, absTarget, frame.cwd, opts, frame.user);
       if (res.error) return fail(res.error);
       for (const segs of res.lines) out.push(makeLine(segs));
       if (targets.length > 1 && i < targets.length - 1) out.push(textLine(''));
     }
+
+    if (touchedDisconnectedDrive) {
+      out.push(
+        textLine(
+          'Google Drive is not connected yet. Use "Sign in with Google" at the top to load your Drive files into ~/drive.',
+          'warning'
+        )
+      );
+      return { tab, output: out, success: true, shouldConnectDrive: true };
+    }
     return ok(out);
+  }
+
+  if (cmd === 'drive') {
+    const sub = (args[0] || 'status').toLowerCase();
+    if (frame.machineId !== 'local') {
+      return fail('drive: Google Drive mount is only available on your local terminal machine.');
+    }
+    if (sub === 'status') {
+      if (!driveContext || driveContext.status === 'disconnected') {
+        return {
+          tab,
+          output: [
+            textLine('Google Drive: disconnected', 'warning'),
+            textLine('Mount point: ~/drive (empty until signed in)', 'muted'),
+            textLine('Click "Sign in with Google" above or run "drive connect" to browse your Drive files.', 'muted'),
+          ],
+          success: true,
+        };
+      }
+      if (driveContext.status === 'expired') {
+        return {
+          tab,
+          output: [
+            textLine('Google Drive: session expired — please reconnect using "Sign in with Google" above.', 'warning'),
+          ],
+          success: false,
+          shouldConnectDrive: true,
+        };
+      }
+      return ok([
+        textLine(`Google Drive: ${driveContext.status}${driveContext.email ? ` (${driveContext.email})` : ''}`, 'success'),
+        textLine(`Mount point: ~/drive`, 'default'),
+        textLine(
+          `Synced items: ${driveContext.folderCount ?? 0} folders, ${driveContext.fileCount ?? 0} files`,
+          'muted'
+        ),
+        textLine('Commands: ls ~/drive | ls -al ~/drive | cd ~/drive | drive sync | drive disconnect', 'muted'),
+      ]);
+    }
+    if (sub === 'sync' || sub === 'refresh') {
+      if (!driveContext || driveContext.status !== 'connected') {
+        return {
+          tab,
+          output: [
+            textLine('Google Drive is not connected. Use "Sign in with Google" above to connect.', 'warning'),
+          ],
+          success: false,
+          shouldConnectDrive: true,
+        };
+      }
+      return {
+        tab,
+        output: [textLine('Syncing Google Drive files to ~/drive...', 'muted')],
+        success: true,
+        shouldSyncDrive: true,
+      };
+    }
+    if (sub === 'connect' || sub === 'login') {
+      return {
+        tab,
+        output: [textLine('Use the "Sign in with Google" prompt above to connect your Google Drive.', 'accent')],
+        success: true,
+        shouldConnectDrive: true,
+      };
+    }
+    if (sub === 'disconnect' || sub === 'logout') {
+      return {
+        tab,
+        output: [textLine('Disconnecting Google Drive and clearing ~/drive mount...', 'muted')],
+        success: true,
+        shouldDisconnectDrive: true,
+      };
+    }
+    return fail(`drive: unknown subcommand '${args[0]}'. Try: drive status, drive sync, drive connect, drive disconnect`);
   }
 
   if (cmd === 'pwd') return ok([textLine(frame.cwd, 'default')]);
@@ -1350,6 +1531,9 @@ function runSingleCommand(
     const node = resolveNode(machine.root, absDest, true);
     if (!node) return fail(`cd: ${dest}: No such file or directory`);
     if (node.type !== 'dir') return fail(`cd: ${dest}: Not a directory`);
+    if (!canTraversePath(machine, absDest === '/' ? '/' : `${absDest}/.`, frame.user)) {
+      return fail(`cd: ${dest}: Permission denied`);
+    }
 
     const nextStack = [...tab.stack];
     nextStack[nextStack.length - 1] = {
@@ -1357,7 +1541,19 @@ function runSingleCommand(
       cwd: absDest,
       env: { ...frame.env, OLDPWD: frame.cwd, PWD: absDest },
     };
-    return { tab: { ...tab, stack: nextStack }, output: [], success: true };
+    const driveMountPath = `${home}/drive`;
+    const isEnteringDisconnectedDrive =
+      frame.machineId === 'local' &&
+      (!driveContext || driveContext.status !== 'connected') &&
+      (absDest === driveMountPath || absDest.startsWith(driveMountPath + '/'));
+    return {
+      tab: { ...tab, stack: nextStack },
+      output: isEnteringDisconnectedDrive
+        ? [textLine('Google Drive is not connected yet. Click "Sign in with Google" above to load your Drive files.', 'warning')]
+        : [],
+      success: true,
+      shouldConnectDrive: isEnteringDisconnectedDrive,
+    };
   }
 
   if (cmd === 'cat') {
@@ -1369,10 +1565,13 @@ function runSingleCommand(
     const lines: TerminalLine[] = [];
     for (const arg of fileArgs) {
       const abs = normalizePath(arg, frame.cwd, home);
+      if (!canTraversePath(machine, abs, frame.user)) {
+        return fail(`cat: ${arg}: Permission denied`);
+      }
       const node = resolveNode(machine.root, abs, true);
       if (!node) return fail(`cat: ${arg}: No such file or directory`);
       if (node.type === 'dir') return fail(`cat: ${arg}: Is a directory`);
-      if (abs.startsWith('/etc/bandit_pass/') && node.owner !== frame.user && frame.user !== 'root') {
+      if (!canReadNode(machine, abs, node, frame.user)) {
         return fail(`cat: ${arg}: Permission denied`);
       }
       if (node.type === 'file') {
@@ -1676,9 +1875,15 @@ function runSingleCommand(
     const out: TerminalLine[] = [];
     for (const f of files) {
       const abs = normalizePath(f, frame.cwd, home);
+      if (!canTraversePath(machine, abs, frame.user)) {
+        return fail(`strings: '${f}': Permission denied`);
+      }
       const node = resolveNode(machine.root, abs, true);
       if (!node) return fail(`strings: '${f}': No such file`);
       if (node.type !== 'file') return fail(`strings: Warning: '${f}' is not an ordinary file`);
+      if (!canReadNode(machine, abs, node, frame.user)) {
+        return fail(`strings: '${f}': Permission denied`);
+      }
       extractPrintableStrings(node.content, minLen).forEach((s) => out.push(textLine(s)));
     }
     return ok(out);
@@ -1895,10 +2100,16 @@ function runSingleCommand(
   if (cmd === 'diff') {
     const files = args.filter((a) => !a.startsWith('-'));
     if (files.length < 2) return fail('usage: diff <file1> <file2>');
-    const n1 = resolveNode(machine.root, normalizePath(files[0], frame.cwd, home), true);
-    const n2 = resolveNode(machine.root, normalizePath(files[1], frame.cwd, home), true);
+    const abs1 = normalizePath(files[0], frame.cwd, home);
+    const abs2 = normalizePath(files[1], frame.cwd, home);
+    if (!canTraversePath(machine, abs1, frame.user)) return fail(`diff: ${files[0]}: Permission denied`);
+    if (!canTraversePath(machine, abs2, frame.user)) return fail(`diff: ${files[1]}: Permission denied`);
+    const n1 = resolveNode(machine.root, abs1, true);
+    const n2 = resolveNode(machine.root, abs2, true);
     if (!n1 || n1.type !== 'file') return fail(`diff: ${files[0]}: No such file`);
     if (!n2 || n2.type !== 'file') return fail(`diff: ${files[1]}: No such file`);
+    if (!canReadNode(machine, abs1, n1, frame.user)) return fail(`diff: ${files[0]}: Permission denied`);
+    if (!canReadNode(machine, abs2, n2, frame.user)) return fail(`diff: ${files[1]}: Permission denied`);
 
     const l1 = n1.content.split('\n');
     const l2 = n2.content.split('\n');
@@ -1928,14 +2139,14 @@ function runSingleCommand(
             textLine('31046/tcp open  echo', 'default'),
             textLine('31518/tcp open  ssl/echo', 'default'),
             textLine('31691/tcp open  echo', 'default'),
-            textLine('31790/tcp open  ssl/unknown', 'success', true),
+            textLine('31790/tcp open  ssl/unknown', 'default'),
             textLine('31960/tcp open  echo', 'default'),
           ]
         : [
             textLine('2220/tcp  open  ssh', 'default'),
-            textLine('30000/tcp open  bandit14-daemon', 'default'),
-            textLine('30001/tcp open  ssl/bandit15-daemon', 'default'),
-            textLine('30002/tcp open  bandit24-pin', 'default'),
+            textLine('30000/tcp open  unknown', 'default'),
+            textLine('30001/tcp open  ssl/unknown', 'default'),
+            textLine('30002/tcp open  unknown', 'default'),
           ]),
       textLine('Nmap done: 1 IP address (1 host up) scanned in 0.42 seconds', 'muted'),
     ]);
@@ -1958,7 +2169,7 @@ function runSingleCommand(
         }
         return ok([
           textLine('CONNECTED(00000003)', 'muted'),
-          textLine('Wrong! Send the bandit15 password via stdin (e.g. echo "<pass>" | openssl s_client -connect localhost:30001).', 'warning'),
+          textLine('Wrong! Please enter the correct current password.', 'warning'),
         ]);
       }
 
@@ -2051,9 +2262,9 @@ function runSingleCommand(
       machine.ncListeners = machine.ncListeners || {};
       machine.ncListeners[listenPort] = {
         user: frame.user,
-        payload: stdin || machine.users['bandit20']?.password || '',
+        payload: stdin || '',
       };
-      return ok([textLine(`Listening on 0.0.0.0:${listenPort} (ready for suconnect ${listenPort})`, 'muted')]);
+      return ok([textLine(`Listening on 0.0.0.0:${listenPort}`, 'muted')]);
     }
 
     const host = args[0];
@@ -2074,8 +2285,7 @@ function runSingleCommand(
       const b24 = machine.users['bandit24']?.password || 'gb8KRRCsshuZXI0tUuR6ypOFjiZbf3G8';
       const hasValidGuess =
         stdin &&
-        (stdin.includes(`${b24} 1234`) ||
-          stdin.includes(`${b24} 0042`) ||
+        (stdin.includes(`${b24} 4927`) ||
           (stdin.includes(b24) && stdin.split('\n').length > 100));
       if (hasValidGuess) {
         return ok([
@@ -2142,6 +2352,10 @@ function runSingleCommand(
                   'success',
                   true
                 ),
+                textLine(
+                  'Configured model: opencode/big-pickle (Big Pickle) in ~/.config/opencode/opencode.json',
+                  'accent'
+                ),
               ],
             };
             continue;
@@ -2195,9 +2409,11 @@ function runSingleCommand(
     const targetFile = args.find((a) => !a.startsWith('-'));
     if (!targetFile) return fail('Missing filename');
     const abs = normalizePath(targetFile, frame.cwd, home);
+    if (!canTraversePath(machine, abs, frame.user)) return fail(`${targetFile}: Permission denied`);
     const existing = resolveNode(machine.root, abs, true);
     if (!existing) return fail(`${targetFile}: No such file or directory`);
     if (existing.type === 'dir') return fail(`${targetFile} is a directory`);
+    if (!canReadNode(machine, abs, existing, frame.user)) return fail(`${targetFile}: Permission denied`);
     const content = existing.type === 'file' ? existing.content : '';
     if (isOutputCaptured || tab.opencodeOpen) {
       return ok(content.split('\n').map((l) => textLine(l)));
@@ -2215,8 +2431,10 @@ function runSingleCommand(
   if (cmd === 'more' || cmd === 'vi' || cmd === 'vim' || cmd === 'nano' || cmd === 'edit') {
     if (args.length === 0) return fail(`Usage: ${cmd} <filename>`);
     const abs = normalizePath(args[0], frame.cwd, home);
+    if (!canTraversePath(machine, abs, frame.user)) return fail(`${cmd}: ${args[0]}: Permission denied`);
     const existing = resolveNode(machine.root, abs, true);
     if (existing && existing.type === 'dir') return fail(`${cmd}: '${args[0]}' is a directory`);
+    if (existing && !canReadNode(machine, abs, existing, frame.user)) return fail(`${cmd}: ${args[0]}: Permission denied`);
     if (cmd === 'more' && !existing) return fail(`more: stat of ${args[0]} failed: No such file or directory`);
     const parentInfo = resolveParentDir(machine.root, abs);
     if (!parentInfo) return fail(`${cmd}: cannot open '${args[0]}': Parent directory does not exist`);
@@ -2406,6 +2624,9 @@ function runSingleCommand(
     if (dirs.length === 0) return fail('mkdir: missing operand');
     for (const d of dirs) {
       const abs = normalizePath(d, frame.cwd, home);
+      if (isDriveNodePath(machine.root, abs)) {
+        return fail(`mkdir: cannot create directory '${d}': Read-only file system (Google Drive mounted read-only)`);
+      }
       if (recursive) {
         const parts = abs.split('/').filter(Boolean);
         let cur: VfsDirectory = machine.root;
@@ -2449,6 +2670,9 @@ function runSingleCommand(
     if (args.length === 0) return fail('touch: missing file operand');
     for (const fileArg of args) {
       const abs = normalizePath(fileArg, frame.cwd, home);
+      if (isDriveNodePath(machine.root, abs)) {
+        return fail(`touch: cannot touch '${fileArg}': Read-only file system (Google Drive mounted read-only)`);
+      }
       const existing = resolveNode(machine.root, abs, false);
       if (existing) existing.mtime = getCurrentTimestamp();
       else {
@@ -2468,6 +2692,9 @@ function runSingleCommand(
     for (const t of targets) {
       const abs = normalizePath(t, frame.cwd, home);
       if (abs === '/') return fail(`${cmd}: refusing to remove '/'`);
+      if (isDriveNodePath(machine.root, abs)) {
+        return fail(`${cmd}: cannot remove '${t}': Read-only file system (Google Drive mounted read-only)`);
+      }
       const parentInfo = resolveParentDir(machine.root, abs);
       if (!parentInfo || !parentInfo.parent.children[parentInfo.name]) {
         if (force) continue;
@@ -2492,8 +2719,17 @@ function runSingleCommand(
     if (nonFlags.length < 2) return fail(`${cmd}: missing destination file operand`);
     const [srcArg, dstArg] = nonFlags;
     const absSrc = normalizePath(srcArg, frame.cwd, home);
+    if (cmd === 'mv' && isDriveNodePath(machine.root, absSrc)) {
+      return fail(`mv: cannot move '${srcArg}': Read-only file system (Google Drive mounted read-only)`);
+    }
+    if (!canTraversePath(machine, absSrc, frame.user)) {
+      return fail(`${cmd}: cannot open '${srcArg}' for reading: Permission denied`);
+    }
     const srcNode = resolveNode(machine.root, absSrc, false);
     if (!srcNode) return fail(`${cmd}: cannot stat '${srcArg}': No such file or directory`);
+    if (!canReadNode(machine, absSrc, srcNode, frame.user)) {
+      return fail(`${cmd}: cannot open '${srcArg}' for reading: Permission denied`);
+    }
 
     let absDst = normalizePath(dstArg, frame.cwd, home);
     const existingDst = resolveNode(machine.root, absDst, true);
@@ -2501,10 +2737,33 @@ function runSingleCommand(
       absDst = absDst === '/' ? `/${srcNode.name}` : `${absDst}/${srcNode.name}`;
     }
 
+    if (isDriveNodePath(machine.root, absDst)) {
+      return fail(`${cmd}: cannot create '${dstArg}': Read-only file system (Google Drive mounted read-only)`);
+    }
+
     const dstParent = resolveParentDir(machine.root, absDst);
     if (!dstParent) return fail(`${cmd}: cannot create '${dstArg}': No such file or directory`);
 
-    const cloneNode = JSON.parse(JSON.stringify(srcNode)) as VfsNode;
+    const stripDriveProps = (n: VfsNode): VfsNode => {
+      const cleaned = { ...n };
+      delete cleaned.isDrive;
+      delete cleaned.driveId;
+      delete cleaned.driveMimeType;
+      delete cleaned.driveWebViewLink;
+      if (cleaned.type === 'file') {
+        delete cleaned.driveSize;
+        delete cleaned.driveFetched;
+      } else if (cleaned.type === 'dir') {
+        const nextChildren: Record<string, VfsNode> = {};
+        for (const [k, child] of Object.entries(cleaned.children)) {
+          nextChildren[k] = stripDriveProps(child);
+        }
+        cleaned.children = nextChildren;
+      }
+      return cleaned;
+    };
+
+    const cloneNode = stripDriveProps(JSON.parse(JSON.stringify(srcNode)) as VfsNode);
     cloneNode.name = dstParent.name;
     cloneNode.mtime = getCurrentTimestamp();
     dstParent.parent.children[dstParent.name] = cloneNode;
@@ -2521,6 +2780,9 @@ function runSingleCommand(
     const [modeArg, ...targets] = args;
     for (const t of targets) {
       const abs = normalizePath(t, frame.cwd, home);
+      if (isDriveNodePath(machine.root, abs)) {
+        return fail(`chmod: changing permissions of '${t}': Read-only file system (Google Drive mounted read-only)`);
+      }
       const node = resolveNode(machine.root, abs, false);
       if (!node) return fail(`chmod: cannot access '${t}': No such file or directory`);
       if (/^[0-7]{3,4}$/.test(modeArg)) {
@@ -2546,6 +2808,9 @@ function runSingleCommand(
     if (!isSymbolic || paths.length < 2) return fail('Usage: ln -s <target> <link_name>');
     const [target, linkName] = paths;
     const absLink = normalizePath(linkName, frame.cwd, home);
+    if (isDriveNodePath(machine.root, absLink)) {
+      return fail(`ln: failed to create symbolic link '${linkName}': Read-only file system (Google Drive mounted read-only)`);
+    }
     const parentInfo = resolveParentDir(machine.root, absLink);
     if (!parentInfo) return fail(`ln: failed to create symbolic link '${linkName}'`);
     parentInfo.parent.children[parentInfo.name] = {
@@ -3503,6 +3768,7 @@ function runSingleCommand(
       textLine('    npm i -g opencode-ai | brew install opencode      Also supports apt/snap/pacman'),
       textLine('    sudo apt install blender | brew install blender   Install Blender 4.3.2'),
       textLine('    opencode, blender, blender -b -f 1                Launch or run installed apps'),
+      textLine('    drive status, drive sync, ls -al ~/drive          Browse connected Google Drive'),
     ]);
   }
 
@@ -3517,14 +3783,53 @@ function runSingleCommand(
         cwd: autoAbs,
         env: { ...frame.env, OLDPWD: frame.cwd, PWD: autoAbs },
       };
-      return { tab: { ...tab, stack: nextStack }, output: [], success: true };
+      const driveMountPath = `${home}/drive`;
+      const isEnteringDisconnectedDrive =
+        frame.machineId === 'local' &&
+        (!driveContext || driveContext.status !== 'connected') &&
+        (autoAbs === driveMountPath || autoAbs.startsWith(driveMountPath + '/'));
+      return {
+        tab: { ...tab, stack: nextStack },
+        output: isEnteringDisconnectedDrive
+          ? [textLine('Google Drive is not connected yet. Click "Sign in with Google" above to load your Drive files.', 'warning')]
+          : [],
+        success: true,
+        shouldConnectDrive: isEnteringDisconnectedDrive,
+      };
     }
   }
 
   return fail(`zsh: command not found: ${cmd}`);
 }
 
+export function findUnfetchedDriveFilesInCommand(
+  rawInput: string,
+  machines: Record<string, HostMachine>,
+  tab: TerminalTab
+): string[] {
+  const frame = getActiveFrame(tab);
+  if (frame.machineId !== 'local') return [];
+  const machine = machines[frame.machineId];
+  const home = machine?.users[frame.user]?.home || `/home/${frame.user}`;
+
+  const found = new Set<string>();
+  const tokens = tokenizeArgs(rawInput);
+  for (const tok of tokens) {
+    if (!tok.value || tok.value.startsWith('-')) continue;
+    const expanded = tok.quoted ? [tok.value] : expandGlobToken(tok.value, machine, frame.cwd, home);
+    for (const candidate of expanded) {
+      const abs = normalizePath(candidate, frame.cwd, home);
+      const node = resolveNode(machine.root, abs, true);
+      if (node && node.type === 'file' && node.isDrive && node.driveId && !node.driveFetched) {
+        found.add(abs);
+      }
+    }
+  }
+  return Array.from(found);
+}
+
 export const ALL_COMMANDS = [
+  'drive',
   'ssh',
   'ssh-keygen',
   'ssh-copy-id',

@@ -261,11 +261,35 @@ export function provisionLocalAccount(
             username,
             group
           ),
+          {
+            type: 'dir',
+            name: 'drive',
+            mode: '0755',
+            owner: username,
+            group,
+            mtime: 'Dec 16 12:45',
+            isDrive: true,
+            children: {},
+          },
         ],
         '0755',
         username,
         group
       );
+    } else {
+      const userHomeDir = homeParent.children[username] as VfsDirectory;
+      if (!userHomeDir.children.drive) {
+        userHomeDir.children.drive = {
+          type: 'dir',
+          name: 'drive',
+          mode: '0755',
+          owner: username,
+          group,
+          mtime: 'Dec 16 12:45',
+          isDrive: true,
+          children: {},
+        };
+      }
     }
   }
 
@@ -578,21 +602,24 @@ Host atlas
   }
   const bandit8Lines = bandit8Entries.join('\n') + '\n';
 
-  // Bandit 9: ~4KB binary blob with scattered decoy strings and === password buried deep inside
+  // Bandit 9: ~16KB binary blob with 150+ scattered decoy strings and === password buried deep inside
   const bandit9Chunks: string[] = [];
-  for (let i = 0; i < 65; i++) {
+  for (let i = 0; i < 240; i++) {
     bandit9Chunks.push(binaryNoise(30000 + i * 19, 44));
-    if (i === 41) {
+    if (i === 168) {
       bandit9Chunks.push(`========== ${banditPasswords.bandit10}`);
     } else if (i % 5 === 0) {
-      bandit9Chunks.push(`== ${deterministicToken(40000 + i, 12)}`);
+      bandit9Chunks.push(`== ${deterministicToken(40000 + i, 32)}`);
     } else if (i % 3 === 0) {
-      bandit9Chunks.push(`= ${deterministicToken(41000 + i, 8)}`);
+      bandit9Chunks.push(`= ${deterministicToken(41000 + i, 24)}`);
     } else {
-      bandit9Chunks.push(deterministicToken(42000 + i, 5));
+      bandit9Chunks.push(deterministicToken(42000 + i, 12));
+    }
+    if (i % 12 === 0) {
+      bandit9Chunks.push('\n');
     }
   }
-  bandit9Chunks.push(binaryNoise(39999, 64));
+  bandit9Chunks.push(binaryNoise(39999, 128));
   const bandit9Binary = bandit9Chunks.join('');
 
   // Bandit 17: 100-line password lists with only 1 modified line
@@ -615,7 +642,7 @@ Host atlas
     hostname: 'bandit.labs.overthewire.org',
     ip: '185.206.144.84',
     port: 2220,
-    role: 'OverTheWire Bandit Lab (Hardened)',
+    role: 'OverTheWire Bandit Lab (Hardened v2)',
     osName: 'RelayOS Bandit Arena (Levels 0-33)',
     arch: 'x86_64-sim',
     fingerprint: 'SHA256:BanditOverTheWireED25519Key9901',
@@ -637,10 +664,10 @@ Host atlas
         dir(
           'home',
           [
-            dir('bandit0', [file('readme', `Congratulations! The password for bandit1 is: ${banditPasswords.bandit1}\n`, '0640', 'bandit0', 'bandit0')], '0755', 'bandit0', 'bandit0'),
-            dir('bandit1', [file('-', `${banditPasswords.bandit2}\n`, '0640', 'bandit1', 'bandit1')], '0755', 'bandit1', 'bandit1'),
-            dir('bandit2', [file('spaces in this filename', `${banditPasswords.bandit3}\n`, '0640', 'bandit2', 'bandit2')], '0755', 'bandit2', 'bandit2'),
-            dir('bandit3', [dir('inhere', [file('.hidden', `${banditPasswords.bandit4}\n`, '0640', 'bandit3', 'bandit3')], '0755', 'bandit3', 'bandit3')], '0755', 'bandit3', 'bandit3'),
+            dir('bandit0', [file('readme', `Congratulations! The password for bandit1 is: ${banditPasswords.bandit1}\n`, '0640', 'bandit0', 'bandit0')], '0750', 'bandit0', 'bandit0'),
+            dir('bandit1', [file('-', `${banditPasswords.bandit2}\n`, '0640', 'bandit1', 'bandit1')], '0750', 'bandit1', 'bandit1'),
+            dir('bandit2', [file('--spaces in this filename--', `${banditPasswords.bandit3}\n`, '0640', 'bandit2', 'bandit2')], '0750', 'bandit2', 'bandit2'),
+            dir('bandit3', [dir('inhere', [file('...Hiding-From-You', `${banditPasswords.bandit4}\n`, '0640', 'bandit3', 'bandit3')], '0750', 'bandit3', 'bandit3')], '0750', 'bandit3', 'bandit3'),
             dir(
               'bandit4',
               [
@@ -649,24 +676,24 @@ Host atlas
                   Array.from({ length: 10 }, (_, idx) => {
                     const fname = `-file0${idx}`;
                     if (idx === 7) {
-                      return file(fname, `${banditPasswords.bandit5}\n`, '0644', 'bandit4', 'bandit4');
+                      return file(fname, `${banditPasswords.bandit5}\n`, '0640', 'bandit4', 'bandit4');
                     }
                     return file(
                       fname,
                       binaryNoise(7000 + idx * 97, 33),
-                      '0644',
+                      '0640',
                       'bandit4',
                       'bandit4',
                       'Dec 16 11:00',
                       true
                     );
                   }),
-                  '0755',
+                  '0750',
                   'bandit4',
                   'bandit4'
                 ),
               ],
-              '0755',
+              '0750',
               'bandit4',
               'bandit4'
             ),
@@ -678,58 +705,58 @@ Host atlas
                   Array.from({ length: 20 }, (_, dIdx) => {
                     const dName = `maybehere${String(dIdx).padStart(2, '0')}`;
                     const children: VfsNode[] = [
-                      file('.file1', binaryNoise(8100 + dIdx, 1033), '0644', 'bandit5', 'bandit5', 'Dec 16 11:00', true),
-                      file('spaces file1', padToSize(deterministicToken(8200 + dIdx, 40), 512), '0644', 'bandit5', 'bandit5'),
+                      file('.file1', binaryNoise(8100 + dIdx, 1033), '0640', 'bandit5', 'bandit5', 'Dec 16 11:00', true),
+                      file('spaces file1', padToSize(deterministicToken(8200 + dIdx, 40), 512), '0640', 'bandit5', 'bandit5'),
                       file(
                         '.file2',
                         dIdx === 7
                           ? padToSize(banditPasswords.bandit6, 1033)
                           : padToSize(deterministicToken(8300 + dIdx, 32), dIdx % 2 === 0 ? 1033 : 890),
-                        dIdx === 7 ? '0644' : dIdx % 2 === 0 ? '0755' : '0644',
+                        dIdx === 7 ? '0640' : dIdx % 2 === 0 ? '0750' : '0640',
                         'bandit5',
                         'bandit5'
                       ),
-                      file('.file3', padToSize(deterministicToken(8400 + dIdx, 32), 2048), '0644', 'bandit5', 'bandit5'),
+                      file('.file3', padToSize(deterministicToken(8400 + dIdx, 32), 2048), '0640', 'bandit5', 'bandit5'),
                     ];
-                    return dir(dName, children, '0755', 'bandit5', 'bandit5');
+                    return dir(dName, children, '0750', 'bandit5', 'bandit5');
                   }),
-                  '0755',
+                  '0750',
                   'bandit5',
                   'bandit5'
                 ),
               ],
-              '0755',
+              '0750',
               'bandit5',
               'bandit5'
             ),
-            dir('bandit6', [file('hint.txt', 'Find the file owned by user bandit7, group bandit6, 33 bytes.\n', '0644', 'bandit6', 'bandit6')], '0755', 'bandit6', 'bandit6'),
-            dir('bandit7', [file('data.txt', bandit7Lines, '0644', 'bandit7', 'bandit7')], '0755', 'bandit7', 'bandit7'),
-            dir('bandit8', [file('data.txt', bandit8Lines, '0644', 'bandit8', 'bandit8')], '0755', 'bandit8', 'bandit8'),
-            dir('bandit9', [file('data.txt', bandit9Binary, '0644', 'bandit9', 'bandit9', 'Dec 16 11:00', true)], '0755', 'bandit9', 'bandit9'),
-            dir('bandit10', [file('data.txt', 'VGhlIHBhc3N3b3JkIGlzIGR0UjE3M2ZaS2IwY1laWUd6MFk1dHJSN213V0J1Sm9TCg==\n', '0644', 'bandit10', 'bandit10')], '0755', 'bandit10', 'bandit10'),
-            dir('bandit11', [file('data.txt', rot13Text(`The password is ${banditPasswords.bandit12}\n`), '0644', 'bandit11', 'bandit11')], '0755', 'bandit11', 'bandit11'),
-            dir('bandit12', [file('data.txt', bandit12Hexdump, '0644', 'bandit12', 'bandit12')], '0755', 'bandit12', 'bandit12'),
-            dir('bandit13', [file('sshkey.private', BANDIT14_PRIVATE_KEY, '0600', 'bandit13', 'bandit13')], '0755', 'bandit13', 'bandit13'),
-            dir('bandit14', [dir('.ssh', [file('authorized_keys', BANDIT14_PUBLIC_KEY + '\n', '0600', 'bandit14', 'bandit14')], '0700', 'bandit14', 'bandit14'), file('readme', 'Submit the password of bandit14 to port 30000 on localhost.\n', '0644', 'bandit14', 'bandit14')], '0755', 'bandit14', 'bandit14'),
-            dir('bandit15', [file('readme', 'Submit the password of bandit15 to port 30001 on localhost using SSL (openssl s_client -connect localhost:30001).\n', '0644', 'bandit15', 'bandit15')], '0755', 'bandit15', 'bandit15'),
-            dir('bandit16', [file('readme', 'Scan ports 31000-32000 on localhost (nmap -p 31000-32000 localhost) and send bandit16 password over SSL.\n', '0644', 'bandit16', 'bandit16')], '0755', 'bandit16', 'bandit16'),
-            dir('bandit17', [dir('.ssh', [file('authorized_keys', BANDIT17_PUBLIC_KEY + '\n', '0600', 'bandit17', 'bandit17')], '0700', 'bandit17', 'bandit17'), file('passwords.old', bandit17Old, '0644', 'bandit17', 'bandit17'), file('passwords.new', bandit17New, '0644', 'bandit17', 'bandit17')], '0755', 'bandit17', 'bandit17'),
-            dir('bandit18', [file('readme', `${banditPasswords.bandit19}\n`, '0640', 'bandit18', 'bandit18')], '0755', 'bandit18', 'bandit18'),
-            dir('bandit19', [file('bandit20-do', '[ELF setuid binary running commands as bandit20]', '4750', 'bandit20', 'bandit19', 'Dec 16 10:00', true)], '0755', 'bandit19', 'bandit19'),
-            dir('bandit20', [file('suconnect', '[ELF setuid binary connecting to localhost:<port> as bandit21]', '4750', 'bandit21', 'bandit20', 'Dec 16 10:00', true)], '0755', 'bandit20', 'bandit20'),
-            dir('bandit21', [file('readme', 'Check /etc/cron.d/ for scheduled jobs.\n', '0644', 'bandit21', 'bandit21')], '0755', 'bandit21', 'bandit21'),
-            dir('bandit22', [file('readme', 'Check /etc/cron.d/cronjob_bandit23.\n', '0644', 'bandit22', 'bandit22')], '0755', 'bandit22', 'bandit22'),
-            dir('bandit23', [file('readme', 'Check /etc/cron.d/cronjob_bandit24 and place an executable script in /var/spool/bandit24/foo.\n', '0644', 'bandit23', 'bandit23')], '0755', 'bandit23', 'bandit23'),
-            dir('bandit24', [file('readme', 'Brute-force the 4-digit PIN daemon on localhost port 30002.\n', '0644', 'bandit24', 'bandit24')], '0755', 'bandit24', 'bandit24'),
-            dir('bandit25', [file('bandit26.sshkey', BANDIT14_PRIVATE_KEY, '0600', 'bandit25', 'bandit25')], '0755', 'bandit25', 'bandit25'),
-            dir('bandit26', [file('text.txt', '  _                     _ _ _   ____   __\n | |__   __ _ _ __   __| (_) |_|___ \\ / /_\n | \'_ \\ / _` | \'_ \\ / _` | | __| __) | \'_ \\\n | |_) | (_| | | | | (_| | | |_ / __/| (_) |\n |_.__/ \\__,_|_| |_|\\__,_|_|\\__|_____|\\___/\n', '0644', 'bandit26', 'bandit26'), file('bandit27-do', '[ELF setuid binary running commands as bandit27]', '4750', 'bandit27', 'bandit26', 'Dec 16 10:00', true)], '0755', 'bandit26', 'bandit26'),
-            dir('bandit27', [file('readme', 'Clone ssh://bandit27-git@localhost:2220/home/bandit27-git/repo\n', '0644', 'bandit27', 'bandit27')], '0755', 'bandit27', 'bandit27'),
-            dir('bandit28', [file('readme', 'Clone ssh://bandit28-git@localhost:2220/home/bandit28-git/repo\n', '0644', 'bandit28', 'bandit28')], '0755', 'bandit28', 'bandit28'),
-            dir('bandit29', [file('readme', 'Clone ssh://bandit29-git@localhost:2220/home/bandit29-git/repo\n', '0644', 'bandit29', 'bandit29')], '0755', 'bandit29', 'bandit29'),
-            dir('bandit30', [file('readme', 'Clone ssh://bandit30-git@localhost:2220/home/bandit30-git/repo\n', '0644', 'bandit30', 'bandit30')], '0755', 'bandit30', 'bandit30'),
-            dir('bandit31', [file('readme', 'Clone ssh://bandit31-git@localhost:2220/home/bandit31-git/repo\n', '0644', 'bandit31', 'bandit31')], '0755', 'bandit31', 'bandit31'),
-            dir('bandit32', [file('readme', 'UPPERCASE SHELL! Type $0 to escape to /bin/sh and read /etc/bandit_pass/bandit33.\n', '0644', 'bandit32', 'bandit32')], '0755', 'bandit32', 'bandit32'),
-            dir('bandit33', [file('README.txt', 'Congratulations on solving OverTheWire Bandit Levels 0 through 33!\nYou are a true shell master.\n', '0644', 'bandit33', 'bandit33')], '0755', 'bandit33', 'bandit33'),
+            dir('bandit6', [], '0750', 'bandit6', 'bandit6'),
+            dir('bandit7', [file('data.txt', bandit7Lines, '0640', 'bandit7', 'bandit7')], '0750', 'bandit7', 'bandit7'),
+            dir('bandit8', [file('data.txt', bandit8Lines, '0640', 'bandit8', 'bandit8')], '0750', 'bandit8', 'bandit8'),
+            dir('bandit9', [file('data.txt', bandit9Binary, '0640', 'bandit9', 'bandit9', 'Dec 16 11:00', true)], '0750', 'bandit9', 'bandit9'),
+            dir('bandit10', [file('data.txt', 'VGhlIHBhc3N3b3JkIGlzIGR0UjE3M2ZaS2IwY1laWUd6MFk1dHJSN213V0J1Sm9TCg==\n', '0640', 'bandit10', 'bandit10')], '0750', 'bandit10', 'bandit10'),
+            dir('bandit11', [file('data.txt', rot13Text(`The password is ${banditPasswords.bandit12}\n`), '0640', 'bandit11', 'bandit11')], '0750', 'bandit11', 'bandit11'),
+            dir('bandit12', [file('data.txt', bandit12Hexdump, '0640', 'bandit12', 'bandit12')], '0750', 'bandit12', 'bandit12'),
+            dir('bandit13', [file('sshkey.private', BANDIT14_PRIVATE_KEY, '0600', 'bandit13', 'bandit13')], '0750', 'bandit13', 'bandit13'),
+            dir('bandit14', [dir('.ssh', [file('authorized_keys', BANDIT14_PUBLIC_KEY + '\n', '0600', 'bandit14', 'bandit14')], '0700', 'bandit14', 'bandit14')], '0750', 'bandit14', 'bandit14'),
+            dir('bandit15', [], '0750', 'bandit15', 'bandit15'),
+            dir('bandit16', [], '0750', 'bandit16', 'bandit16'),
+            dir('bandit17', [dir('.ssh', [file('authorized_keys', BANDIT17_PUBLIC_KEY + '\n', '0600', 'bandit17', 'bandit17')], '0700', 'bandit17', 'bandit17'), file('passwords.old', bandit17Old, '0640', 'bandit17', 'bandit17'), file('passwords.new', bandit17New, '0640', 'bandit17', 'bandit17')], '0750', 'bandit17', 'bandit17'),
+            dir('bandit18', [file('readme', `${banditPasswords.bandit19}\n`, '0640', 'bandit18', 'bandit18')], '0750', 'bandit18', 'bandit18'),
+            dir('bandit19', [file('bandit20-do', '[ELF setuid binary running commands as bandit20]', '4750', 'bandit20', 'bandit19', 'Dec 16 10:00', true)], '0750', 'bandit19', 'bandit19'),
+            dir('bandit20', [file('suconnect', '[ELF setuid binary connecting to localhost:<port> as bandit21]', '4750', 'bandit21', 'bandit20', 'Dec 16 10:00', true)], '0750', 'bandit20', 'bandit20'),
+            dir('bandit21', [], '0750', 'bandit21', 'bandit21'),
+            dir('bandit22', [], '0750', 'bandit22', 'bandit22'),
+            dir('bandit23', [], '0750', 'bandit23', 'bandit23'),
+            dir('bandit24', [], '0750', 'bandit24', 'bandit24'),
+            dir('bandit25', [file('bandit26.sshkey', BANDIT14_PRIVATE_KEY, '0600', 'bandit25', 'bandit25')], '0750', 'bandit25', 'bandit25'),
+            dir('bandit26', [file('text.txt', '  _                     _ _ _   ____   __\n | |__   __ _ _ __   __| (_) |_|___ \\ / /_\n | \'_ \\ / _` | \'_ \\ / _` | | __| __) | \'_ \\\n | |_) | (_| | | | | (_| | | |_ / __/| (_) |\n |_.__/ \\__,_|_| |_|\\__,_|_|\\__|_____|\\___/\n', '0640', 'bandit26', 'bandit26'), file('bandit27-do', '[ELF setuid binary running commands as bandit27]', '4750', 'bandit27', 'bandit26', 'Dec 16 10:00', true)], '0750', 'bandit26', 'bandit26'),
+            dir('bandit27', [file('readme', 'Repo: ssh://bandit27-git@localhost:2220/home/bandit27-git/repo\n', '0640', 'bandit27', 'bandit27')], '0750', 'bandit27', 'bandit27'),
+            dir('bandit28', [file('readme', 'Repo: ssh://bandit28-git@localhost:2220/home/bandit28-git/repo\n', '0640', 'bandit28', 'bandit28')], '0750', 'bandit28', 'bandit28'),
+            dir('bandit29', [file('readme', 'Repo: ssh://bandit29-git@localhost:2220/home/bandit29-git/repo\n', '0640', 'bandit29', 'bandit29')], '0750', 'bandit29', 'bandit29'),
+            dir('bandit30', [file('readme', 'Repo: ssh://bandit30-git@localhost:2220/home/bandit30-git/repo\n', '0640', 'bandit30', 'bandit30')], '0750', 'bandit30', 'bandit30'),
+            dir('bandit31', [file('readme', 'Repo: ssh://bandit31-git@localhost:2220/home/bandit31-git/repo\n', '0640', 'bandit31', 'bandit31')], '0750', 'bandit31', 'bandit31'),
+            dir('bandit32', [], '0750', 'bandit32', 'bandit32'),
+            dir('bandit33', [file('README.txt', 'Congratulations on solving OverTheWire Bandit Levels 0 through 33!\nYou are a true shell master.\n', '0640', 'bandit33', 'bandit33')], '0750', 'bandit33', 'bandit33'),
             ...(['bandit27-git', 'bandit28-git', 'bandit29-git', 'bandit30-git', 'bandit31-git'] as const).map((gitUser) =>
               dir(
                 gitUser,
@@ -814,8 +841,17 @@ Host atlas
           [
             file('t7O6lds9S0RqQh9aMcz6ShpAoZKF7fgv', `${banditPasswords.bandit22}\n`, '0644', 'bandit22', 'bandit22'),
             file('8ca319486bfbbc3663ea0fbe81326349', `${banditPasswords.bandit23}\n`, '0644', 'bandit23', 'bandit23'),
+            ...Array.from({ length: 24 }, (_, idx) =>
+              file(
+                deterministicToken(90000 + idx * 13, 32).toLowerCase(),
+                `${deterministicToken(95000 + idx * 29, 32)}\n`,
+                '0640',
+                'root',
+                'root'
+              )
+            ),
           ],
-          '1777',
+          '1733',
           'root',
           'root'
         ),
@@ -825,7 +861,7 @@ Host atlas
             dir(
               'spool',
               [
-                dir('bandit24', [dir('foo', [], '1777', 'bandit24', 'bandit24')], '0755', 'bandit24', 'bandit24'),
+                dir('bandit24', [dir('foo', [], '1773', 'bandit24', 'bandit24')], '0755', 'bandit24', 'bandit24'),
               ],
               '0755',
               'root',
@@ -839,7 +875,12 @@ Host atlas
                   [
                     dir(
                       'info',
-                      [file('bandit7.password', padToSize(banditPasswords.bandit7, 33), '0640', 'bandit7', 'bandit6')],
+                      [
+                        file('bandit7.password', padToSize(banditPasswords.bandit7, 33), '0640', 'bandit7', 'bandit6'),
+                        file('apt.list', padToSize('usr/bin/apt', 64), '0644', 'root', 'root'),
+                        file('base-files.md5sums', padToSize('deadbeef', 33), '0644', 'root', 'root'),
+                        file('dpkg.cfg', padToSize('no-debsig', 48), '0640', 'bandit7', 'bandit6'),
+                      ],
                       '0755',
                       'root',
                       'root'

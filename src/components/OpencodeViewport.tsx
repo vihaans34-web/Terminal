@@ -74,12 +74,18 @@ const THEMES: Record<OpencodeThemeId, OpencodeTheme> = {
   },
 };
 
-const AVAILABLE_MODELS = [
+const BASE_MODELS = [
   { id: 'anthropic/claude-sonnet-4', label: 'claude-sonnet-4', ratePer1k: 0.003 },
   { id: 'openai/gpt-4.1', label: 'gpt-4.1', ratePer1k: 0.002 },
   { id: 'google/gemini-2.5-pro', label: 'gemini-2.5-pro', ratePer1k: 0.0018 },
   { id: 'local/workspace-inspector', label: 'workspace-inspector', ratePer1k: 0 },
 ];
+
+const BIG_PICKLE_MODEL = {
+  id: 'opencode/big-pickle',
+  label: 'Big Pickle',
+  ratePer1k: 0,
+};
 
 interface DiffLine {
   type: 'context' | 'add' | 'del';
@@ -267,6 +273,33 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
   const vfsFiles = useMemo(() => collectVfsFiles(machine, cwd), [machine, cwd]);
   const gitActive = Boolean(resolveNode(machine.root, `${cwd === '/' ? '' : cwd}/.git`, true));
 
+  const opencodeConfig = useMemo(() => {
+    const cfgNode = resolveNode(machine.root, `${home}/.config/opencode/opencode.json`, true);
+    if (cfgNode && cfgNode.type === 'file') {
+      try {
+        const parsed = JSON.parse(cfgNode.content) as {
+          model?: string;
+          provider?: { opencode?: { models?: Record<string, unknown> } };
+        };
+        const hasBigPickle =
+          parsed.model === BIG_PICKLE_MODEL.id ||
+          Boolean(parsed.provider?.opencode?.models?.['big-pickle']);
+        return {
+          configuredModel: typeof parsed.model === 'string' ? parsed.model : undefined,
+          hasBigPickle,
+        };
+      } catch {
+        // Ignore malformed config
+      }
+    }
+    return { configuredModel: undefined, hasBigPickle: false };
+  }, [machine, home]);
+
+  const availableModels = useMemo(
+    () => (opencodeConfig.hasBigPickle ? [BIG_PICKLE_MODEL, ...BASE_MODELS] : BASE_MODELS),
+    [opencodeConfig.hasBigPickle]
+  );
+
   const [persistedInit] = useState(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY_OPENCODE);
@@ -290,7 +323,7 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
     return {
       themeId: 'tokyonight' as OpencodeThemeId,
       mode: 'build' as OpencodeMode,
-      modelId: AVAILABLE_MODELS[0].id,
+      modelId: opencodeConfig.configuredModel || BASE_MODELS[0].id,
       sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
       sessions: [initialSess],
       activeSessionId: initialSess.id,
@@ -299,7 +332,13 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
 
   const [themeId, setThemeId] = useState<OpencodeThemeId>(persistedInit.themeId);
   const [mode, setMode] = useState<OpencodeMode>(persistedInit.mode);
-  const [modelId, setModelId] = useState<string>(persistedInit.modelId);
+  const [modelId, setModelId] = useState<string>(
+    opencodeConfig.configuredModel &&
+      (opencodeConfig.configuredModel === BIG_PICKLE_MODEL.id ||
+        BASE_MODELS.some((m) => m.id === opencodeConfig.configuredModel))
+      ? opencodeConfig.configuredModel
+      : persistedInit.modelId
+  );
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(persistedInit.sidebarOpen);
   const [sessions, setSessions] = useState<OpencodeSession[]>(persistedInit.sessions);
   const [activeSessionId, setActiveSessionId] = useState<string>(persistedInit.activeSessionId);
@@ -318,7 +357,40 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
   const theme = THEMES[themeId] || THEMES.default;
   const activeModel =
-    AVAILABLE_MODELS.find((m) => m.id === modelId) || AVAILABLE_MODELS[0];
+    availableModels.find((m) => m.id === modelId) || availableModels[0];
+
+  const selectModel = (nextModelId: string) => {
+    setModelId(nextModelId);
+    const cfgPath = `${home}/.config/opencode/opencode.json`;
+    const cfgNode = resolveNode(machine.root, cfgPath, true);
+    const cloned = JSON.parse(JSON.stringify(machine)) as HostMachine;
+    let parsedCfg: Record<string, unknown> = {
+      $schema: 'https://opencode.ai/config.json',
+      theme: 'dark',
+      autoupdate: true,
+    };
+    if (cfgNode && cfgNode.type === 'file') {
+      try {
+        const parsed = JSON.parse(cfgNode.content);
+        if (parsed && typeof parsed === 'object') {
+          parsedCfg = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore parse error
+      }
+    }
+    parsedCfg.model = nextModelId;
+    writeFileAtPath(
+      cloned,
+      cfgPath,
+      JSON.stringify(parsedCfg, null, 2) + '\n',
+      frame.user,
+      group,
+      false,
+      '0644'
+    );
+    onUpdateMachine(cloned);
+  };
 
   useEffect(() => {
     try {
@@ -646,17 +718,17 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
     if (raw === '/models' || raw.startsWith('/models ')) {
       const arg = raw.slice('/models'.length).trim();
       if (arg) {
-        const match = AVAILABLE_MODELS.find(
+        const match = availableModels.find(
           (m) => m.id.toLowerCase().includes(arg.toLowerCase()) || m.label.toLowerCase().includes(arg.toLowerCase())
         );
         if (match) {
-          setModelId(match.id);
+          selectModel(match.id);
           updateActiveSession((s) => ({
             ...s,
             items: [
               ...s.items,
               userItem,
-              { id: `m-${Date.now()}`, kind: 'assistant', text: `Switched model to \`${match.id}\`.`, timestamp: nowTime() },
+              { id: `m-${Date.now()}`, kind: 'assistant', text: `Switched model to \`${match.id}\` (${match.label}).`, timestamp: nowTime() },
             ],
           }));
           return;
@@ -672,7 +744,9 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
             kind: 'assistant',
             text:
               `Available models (use \`/models <name>\` or Ctrl+P to switch):\n` +
-              AVAILABLE_MODELS.map((m) => `${m.id === modelId ? '●' : '○'} ${m.id}`).join('\n'),
+              availableModels
+                .map((m) => `${m.id === activeModel.id ? '●' : '○'} ${m.id}${m.id === BIG_PICKLE_MODEL.id ? ' (Big Pickle)' : ''}`)
+                .join('\n'),
             timestamp: nowTime(),
           },
         ],
@@ -934,11 +1008,11 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
       { id: 'undo', label: 'Undo last file change (/undo)', shortcut: '/undo', run: runUndo },
       { id: 'redo', label: 'Redo last file change (/redo)', shortcut: '/redo', run: runRedo },
       { id: 'new-sess', label: 'New OpenCode session', shortcut: '/sessions new', run: createNewSession },
-      ...AVAILABLE_MODELS.map((m) => ({
+      ...availableModels.map((m) => ({
         id: `model-${m.id}`,
-        label: `Model: ${m.id}`,
-        shortcut: m.id === modelId ? 'active' : '',
-        run: () => setModelId(m.id),
+        label: `Model: ${m.id}${m.id === BIG_PICKLE_MODEL.id ? ' (Big Pickle)' : ''}`,
+        shortcut: m.id === activeModel.id ? 'active' : '',
+        run: () => selectModel(m.id),
       })),
       ...(['default', 'tokyonight', 'catppuccin'] as OpencodeThemeId[]).map((tid) => ({
         id: `theme-${tid}`,
@@ -949,7 +1023,7 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
       { id: 'clear', label: 'Clear timeline (/clear)', shortcut: '/clear', run: () => updateActiveSession((s) => ({ ...s, items: [] })) },
       { id: 'exit', label: 'Exit OpenCode (/exit)', shortcut: 'Esc', run: onQuit },
     ],
-    [mode, sidebarOpen, modelId, themeId, activeSession, machine, cwd]
+    [mode, sidebarOpen, activeModel.id, availableModels, themeId, activeSession, machine, cwd]
   );
 
   const filteredPalette = useMemo(() => {
