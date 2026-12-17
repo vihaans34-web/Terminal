@@ -81,6 +81,10 @@ function loadSavedMachines(): Record<string, HostMachine> {
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, HostMachine>;
       if (parsed && parsed.local && parsed['bandit.labs.overthewire.org']) {
+        if (parsed['bandit.labs.overthewire.org'].role !== 'OverTheWire Bandit Lab (Hardened)') {
+          parsed['bandit.labs.overthewire.org'] =
+            createInitialMachines()['bandit.labs.overthewire.org'];
+        }
         return parsed;
       }
     }

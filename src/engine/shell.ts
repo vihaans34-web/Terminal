@@ -9,7 +9,12 @@ import {
   VfsDirectory,
   VfsNode,
 } from '../types/terminal';
-import { BANDIT17_PRIVATE_KEY, formatXxdDump } from '../data/virtualSystems';
+import {
+  BANDIT17_PRIVATE_KEY,
+  decodeBzipLayer,
+  decodeGzipLayer,
+  formatXxdDump,
+} from '../data/virtualSystems';
 import {
   findManEntries,
   formatManPageText,
@@ -1371,10 +1376,29 @@ function runSingleCommand(
         return fail(`cat: ${arg}: Permission denied`);
       }
       if (node.type === 'file') {
-        const split = node.content.endsWith('\n')
-          ? node.content.slice(0, -1).split('\n')
-          : node.content.split('\n');
-        split.forEach((l) => lines.push(textLine(l)));
+        if (node.isBinary && !isOutputCaptured) {
+          // Format binary blobs as realistic terminal replacement noise so passwords aren't casually exposed by cat
+          let sanitized = '';
+          for (let i = 0; i < node.content.length; i++) {
+            const code = node.content.charCodeAt(i);
+            if (code === 10 || code === 9) {
+              sanitized += node.content[i];
+            } else if (code >= 32 && code <= 126) {
+              sanitized += node.content[i];
+            } else {
+              sanitized += '\ufffd';
+            }
+          }
+          const split = sanitized.endsWith('\n')
+            ? sanitized.slice(0, -1).split('\n')
+            : sanitized.split('\n');
+          split.forEach((l) => lines.push(textLine(l, 'muted')));
+        } else {
+          const split = node.content.endsWith('\n')
+            ? node.content.slice(0, -1).split('\n')
+            : node.content.split('\n');
+          split.forEach((l) => lines.push(textLine(l)));
+        }
       }
     }
     return ok(lines);
@@ -1763,13 +1787,20 @@ function runSingleCommand(
     }
     const inFile = files[0];
     const outFile = files[1];
-    if (!inFile) return fail('xxd: missing input file');
-    const absIn = normalizePath(inFile, frame.cwd, home);
-    const inNode = resolveNode(machine.root, absIn, true);
-    if (!inNode || inNode.type !== 'file') return fail(`xxd: ${inFile}: No such file`);
+    let hexSource = '';
+    if (inFile) {
+      const absIn = normalizePath(inFile, frame.cwd, home);
+      const inNode = resolveNode(machine.root, absIn, true);
+      if (!inNode || inNode.type !== 'file') return fail(`xxd: ${inFile}: No such file`);
+      hexSource = inNode.content;
+    } else if (stdin !== null) {
+      hexSource = stdin;
+    } else {
+      return fail('xxd: missing input file');
+    }
 
     let decoded = '';
-    for (const line of inNode.content.split('\n')) {
+    for (const line of hexSource.split('\n')) {
       const m = line.match(/^[0-9a-fA-F]+:\s+([0-9a-fA-F\s]{1,40})/);
       if (!m) continue;
       const hex = m[1].replace(/\s+/g, '');
@@ -1795,13 +1826,16 @@ function runSingleCommand(
     const node = resolveNode(machine.root, abs, true);
     if (!node || node.type !== 'file') return fail(`${cmd}: ${targetArg}: No such file`);
     if (!node.content.startsWith('\x1f\x8b')) return fail(`${cmd}: ${targetArg}: not in gzip format`);
-    const inner = node.content.slice(4);
+    const inner = decodeGzipLayer(node.content);
     if (cmd === 'zcat') return ok([textLine(inner)]);
 
     const outPath = abs.endsWith('.gz') ? abs.slice(0, -3) : `${abs}.out`;
     writeFileAtPath(machine, outPath, inner, frame.user, group, false, '0644');
     const outNode = resolveNode(machine.root, outPath, true);
-    if (outNode && outNode.type === 'file') outNode.isBinary = inner.startsWith('BZh') || inner.includes('ustar');
+    if (outNode && outNode.type === 'file') {
+      outNode.isBinary =
+        inner.startsWith('\x1f\x8b') || inner.startsWith('BZh') || inner.includes('ustar');
+    }
     const pInfo = resolveParentDir(machine.root, abs);
     if (pInfo) delete pInfo.parent.children[pInfo.name];
     return ok([]);
@@ -1815,11 +1849,14 @@ function runSingleCommand(
     const node = resolveNode(machine.root, abs, true);
     if (!node || node.type !== 'file') return fail(`bzip2: Can't open input file ${targetArg}`);
     if (!node.content.startsWith('BZh')) return fail(`bzip2: ${targetArg} is not a bzip2 file.`);
-    const inner = node.content.slice(4);
+    const inner = decodeBzipLayer(node.content);
     const outPath = abs.endsWith('.bz2') ? abs.slice(0, -4) : `${abs}.out`;
     writeFileAtPath(machine, outPath, inner, frame.user, group, false, '0644');
     const outNode = resolveNode(machine.root, outPath, true);
-    if (outNode && outNode.type === 'file') outNode.isBinary = inner.includes('ustar');
+    if (outNode && outNode.type === 'file') {
+      outNode.isBinary =
+        inner.startsWith('\x1f\x8b') || inner.startsWith('BZh') || inner.includes('ustar');
+    }
     const pInfo = resolveParentDir(machine.root, abs);
     if (pInfo) delete pInfo.parent.children[pInfo.name];
     return ok([]);
@@ -1833,9 +1870,10 @@ function runSingleCommand(
     const abs = normalizePath(archiveArg, frame.cwd, home);
     const node = resolveNode(machine.root, abs, true);
     if (!node || node.type !== 'file') return fail(`tar: ${archiveArg}: Cannot open: No such file`);
-    if (!node.content.includes('ustar|')) return fail(`tar: This does not look like a tar archive`);
+    const ustarMarker = node.content.indexOf('ustar|');
+    if (ustarMarker === -1) return fail(`tar: This does not look like a tar archive`);
 
-    const parts = node.content.split('ustar|')[1] || '';
+    const parts = node.content.slice(ustarMarker + 6);
     const sep = parts.indexOf('|');
     const innerName = sep !== -1 ? parts.slice(0, sep) : 'extracted.bin';
     const innerContent = sep !== -1 ? parts.slice(sep + 1) : parts;
@@ -1844,6 +1882,13 @@ function runSingleCommand(
     }
     const destPath = normalizePath(innerName, frame.cwd, home);
     writeFileAtPath(machine, destPath, innerContent, frame.user, group, false, '0644');
+    const destNode = resolveNode(machine.root, destPath, true);
+    if (destNode && destNode.type === 'file') {
+      destNode.isBinary =
+        innerContent.startsWith('\x1f\x8b') ||
+        innerContent.startsWith('BZh') ||
+        innerContent.includes('ustar|');
+    }
     return ok(args.some((a) => a.includes('v')) ? [textLine(innerName)] : []);
   }
 

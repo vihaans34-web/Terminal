@@ -88,6 +88,79 @@ function padToSize(text: string, targetBytes: number): string {
   return text + ' '.repeat(targetBytes - text.length - 1) + '\n';
 }
 
+export function rot13Text(text: string): string {
+  return text.replace(/[A-Za-z]/g, (c) => {
+    const base = c <= 'Z' ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - base + 13) % 26) + base);
+  });
+}
+
+export function encodeGzipLayer(raw: string): string {
+  let out = '\x1f\x8b\x08\x00';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i) & 0xff;
+    const mask = (0x5a + ((i * 31) % 256)) & 0xff;
+    out += String.fromCharCode(code ^ mask);
+  }
+  return out;
+}
+
+export function decodeGzipLayer(encoded: string): string {
+  const body = encoded.slice(4);
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const code = body.charCodeAt(i) & 0xff;
+    const mask = (0x5a + ((i * 31) % 256)) & 0xff;
+    out += String.fromCharCode(code ^ mask);
+  }
+  return out;
+}
+
+export function encodeBzipLayer(raw: string): string {
+  let out = 'BZh9';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i) & 0xff;
+    const mask = (0xa5 + ((i * 17) % 256)) & 0xff;
+    out += String.fromCharCode(code ^ mask);
+  }
+  return out;
+}
+
+export function decodeBzipLayer(encoded: string): string {
+  const body = encoded.slice(4);
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const code = body.charCodeAt(i) & 0xff;
+    const mask = (0xa5 + ((i * 17) % 256)) & 0xff;
+    out += String.fromCharCode(code ^ mask);
+  }
+  return out;
+}
+
+function deterministicToken(seed: number, length = 32): string {
+  const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  let state = (seed >>> 0) || 1;
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    out += alphabet[state % alphabet.length];
+  }
+  return out;
+}
+
+function binaryNoise(seed: number, length: number): string {
+  let state = (seed >>> 0) || 1;
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const b = (state >>> 24) & 0xff;
+    // Keep outside plain ASCII letter/digit range cleanly so `strings` doesn't hit false words
+    const nonPrintable = b < 32 ? b : 0x80 + (b % 127);
+    out += String.fromCharCode(nonPrintable);
+  }
+  return out;
+}
+
 export function sanitizeUnixName(raw: string, fallback: string): string {
   const cleaned = raw
     .trim()
@@ -271,11 +344,17 @@ export function createInitialMachines(): Record<string, HostMachine> {
 
   const seededRepos = createSeededGitRepos(banditPasswords);
 
-  // Build multi-layer virtual archive for Bandit 12: gzip -> bzip2 -> tar(data8.bin)
-  const tarLayer = `ustar|data8.bin|The password is ${banditPasswords.bandit13}\n`;
-  const bzipLayer = `BZh9${tarLayer}`;
-  const gzipLayer = `\x1f\x8b\x08\x00${bzipLayer}`;
-  const bandit12Hexdump = formatXxdDump(gzipLayer);
+  // Build multi-layer virtual archive for Bandit 12:
+  // gzip -> bzip2 -> gzip -> tar(data5.bin) -> tar(data6.bin) -> bzip2 -> gzip -> plaintext
+  const plainBandit12 = `The password is ${banditPasswords.bandit13}\n`;
+  const innerGzip = encodeGzipLayer(plainBandit12);
+  const innerBzip = encodeBzipLayer(innerGzip);
+  const innerTar = `ustar|data6.bin|${innerBzip}`;
+  const outerTar = `ustar|data5.bin|${innerTar}`;
+  const midGzip = encodeGzipLayer(outerTar);
+  const midBzip = encodeBzipLayer(midGzip);
+  const topGzip = encodeGzipLayer(midBzip);
+  const bandit12Hexdump = formatXxdDump(topGzip);
 
   const localMachine: HostMachine = {
     id: 'local',
@@ -446,43 +525,86 @@ Host atlas
     };
   }
 
-  const bandit7Lines = [
-    'aardvark\t92184abCD',
-    'abandoned\t11042efGH',
-    'beacon\t55910ijKL',
-    'cipher\t88231mnOP',
-    `millionth\t${banditPasswords.bandit8}`,
-    'obsidian\t33419qrST',
-    'zenith\t77102uvWX',
-  ].join('\n') + '\n';
+  const wordRoots = [
+    'aardvark', 'abacus', 'abalone', 'abandon', 'abbey', 'abdomen', 'abide', 'ability', 'ablaze', 'aboard',
+    'abound', 'absence', 'absent', 'absorb', 'abstract', 'absurd', 'accent', 'accept', 'access', 'accord',
+    'account', 'accuse', 'achieve', 'acorn', 'acquire', 'across', 'acting', 'action', 'active', 'actor',
+    'actual', 'acuity', 'adapt', 'addict', 'address', 'adhere', 'adjust', 'admire', 'admit', 'adobe',
+    'adopt', 'adorn', 'adult', 'advance', 'advent', 'adverse', 'advice', 'advise', 'aerial', 'affair',
+    'affect', 'affirm', 'afford', 'afield', 'afloat', 'afraid', 'afresh', 'after', 'again', 'against',
+    'agency', 'agenda', 'agent', 'agile', 'aging', 'agony', 'agree', 'ahead', 'ailment', 'aimless',
+    'airbag', 'aircraft', 'airflow', 'airline', 'airmail', 'airport', 'airtight', 'alarm', 'album', 'alchemist',
+    'alcohol', 'alcove', 'alert', 'algebra', 'alias', 'alibi', 'alien', 'align', 'alike', 'alive',
+    'allay', 'allege', 'alley', 'allied', 'allot', 'allow', 'alloy', 'allude', 'allure', 'almond',
+    'almost', 'alone', 'along', 'aloof', 'aloud', 'alpha', 'alpine', 'already', 'also', 'altar',
+    'alter', 'although', 'alto', 'always', 'amass', 'amateur', 'amaze', 'amber', 'ambient', 'ambit',
+    'amble', 'ambush', 'amend', 'amethyst', 'amid', 'amino', 'amiss', 'amity', 'ammo', 'among',
+    'amount', 'ampere', 'ample', 'amplify', 'amuse', 'analog', 'anchor', 'ancient', 'anecdote', 'angel',
+    'anger', 'angle', 'angora', 'angry', 'animal', 'animate', 'ankle', 'annex', 'annual', 'annul',
+    'anode', 'anoint', 'answer', 'anthem', 'anther', 'antic', 'antler', 'anvil', 'anybody', 'anyhow',
+    'anyone', 'anyway', 'aorta', 'apart', 'apathy', 'apex', 'aphid', 'apiece', 'aplomb', 'apology',
+    'apostle', 'appall', 'apparel', 'appeal', 'appear', 'append', 'apple', 'apply', 'appoint', 'apprise',
+    'approve', 'apricot', 'april', 'apron', 'aptitude', 'aqua', 'aquatic', 'arable', 'arbiter', 'arbor',
+    'arcade', 'arcane', 'arch', 'archaic', 'archer', 'archive', 'archway', 'arctic', 'ardent', 'ardor',
+  ];
 
-  const bandit8Lines = [
-    'alphaLine99201',
-    'alphaLine99201',
-    'betaToken44102',
-    'betaToken44102',
-    'gammaHash77319',
-    'gammaHash77319',
-    banditPasswords.bandit9,
-    'deltaNode11890',
-    'deltaNode11890',
-    'epsilonKey55012',
-    'epsilonKey55012',
-  ].join('\n') + '\n';
+  const bandit7Entries: string[] = [];
+  for (let i = 0; i < 1200; i++) {
+    if (i === 734) {
+      bandit7Entries.push(`millionth\t${banditPasswords.bandit8}`);
+    } else {
+      const w = `${wordRoots[i % wordRoots.length]}${i >= wordRoots.length ? Math.floor(i / wordRoots.length) : ''}`;
+      bandit7Entries.push(`${w}\t${deterministicToken(10000 + i * 37)}`);
+    }
+  }
+  const bandit7Lines = bandit7Entries.join('\n') + '\n';
 
-  const bandit17Old = [
-    'alpha001:aaa111',
-    'beta002:bbb222',
-    `gamma003:oldPassWord999`,
-    'delta004:ddd444',
-  ].join('\n') + '\n';
+  const bandit8Entries: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    const tok = deterministicToken(20000 + i * 53);
+    for (let rep = 0; rep < 10; rep++) {
+      bandit8Entries.push(tok);
+    }
+  }
+  bandit8Entries.push(banditPasswords.bandit9);
+  // Deterministic Fisher-Yates shuffle
+  let shuffleSeed = 918273645;
+  for (let i = bandit8Entries.length - 1; i > 0; i--) {
+    shuffleSeed = (Math.imul(shuffleSeed, 1664525) + 1013904223) >>> 0;
+    const j = shuffleSeed % (i + 1);
+    const tmp = bandit8Entries[i];
+    bandit8Entries[i] = bandit8Entries[j];
+    bandit8Entries[j] = tmp;
+  }
+  const bandit8Lines = bandit8Entries.join('\n') + '\n';
 
-  const bandit17New = [
-    'alpha001:aaa111',
-    'beta002:bbb222',
-    `gamma003:${banditPasswords.bandit18}`,
-    'delta004:ddd444',
-  ].join('\n') + '\n';
+  // Bandit 9: ~4KB binary blob with scattered decoy strings and === password buried deep inside
+  const bandit9Chunks: string[] = [];
+  for (let i = 0; i < 65; i++) {
+    bandit9Chunks.push(binaryNoise(30000 + i * 19, 44));
+    if (i === 41) {
+      bandit9Chunks.push(`========== ${banditPasswords.bandit10}`);
+    } else if (i % 5 === 0) {
+      bandit9Chunks.push(`== ${deterministicToken(40000 + i, 12)}`);
+    } else if (i % 3 === 0) {
+      bandit9Chunks.push(`= ${deterministicToken(41000 + i, 8)}`);
+    } else {
+      bandit9Chunks.push(deterministicToken(42000 + i, 5));
+    }
+  }
+  bandit9Chunks.push(binaryNoise(39999, 64));
+  const bandit9Binary = bandit9Chunks.join('');
+
+  // Bandit 17: 100-line password lists with only 1 modified line
+  const bandit17OldArr: string[] = [];
+  const bandit17NewArr: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    const oldVal = deterministicToken(50000 + i * 71);
+    bandit17OldArr.push(oldVal);
+    bandit17NewArr.push(i === 63 ? banditPasswords.bandit18 : oldVal);
+  }
+  const bandit17Old = bandit17OldArr.join('\n') + '\n';
+  const bandit17New = bandit17NewArr.join('\n') + '\n';
 
   const banditPassFiles: VfsNode[] = Object.entries(banditPasswords)
     .filter(([k]) => /^bandit\d+$/.test(k))
@@ -493,7 +615,7 @@ Host atlas
     hostname: 'bandit.labs.overthewire.org',
     ip: '185.206.144.84',
     port: 2220,
-    role: 'OverTheWire Bandit Lab',
+    role: 'OverTheWire Bandit Lab (Hardened)',
     osName: 'RelayOS Bandit Arena (Levels 0-33)',
     arch: 'x86_64-sim',
     fingerprint: 'SHA256:BanditOverTheWireED25519Key9901',
@@ -524,13 +646,21 @@ Host atlas
               [
                 dir(
                   'inhere',
-                  [
-                    file('-file00', '\x00\x9f\x12\x88binary\x00data', '0644', 'bandit4', 'bandit4', 'Dec 16 11:00', true),
-                    file('-file01', '\x7f\x45\x4c\x46\x02\x01\x01', '0644', 'bandit4', 'bandit4', 'Dec 16 11:00', true),
-                    file('-file02', '\xff\xd8\xff\xe0\x00\x10JFIF', '0644', 'bandit4', 'bandit4', 'Dec 16 11:00', true),
-                    file('-file07', `${banditPasswords.bandit5}\n`, '0644', 'bandit4', 'bandit4'),
-                    file('-file08', '\x1f\x8b\x08\x00\x00\x00\x00', '0644', 'bandit4', 'bandit4', 'Dec 16 11:00', true),
-                  ],
+                  Array.from({ length: 10 }, (_, idx) => {
+                    const fname = `-file0${idx}`;
+                    if (idx === 7) {
+                      return file(fname, `${banditPasswords.bandit5}\n`, '0644', 'bandit4', 'bandit4');
+                    }
+                    return file(
+                      fname,
+                      binaryNoise(7000 + idx * 97, 33),
+                      '0644',
+                      'bandit4',
+                      'bandit4',
+                      'Dec 16 11:00',
+                      true
+                    );
+                  }),
                   '0755',
                   'bandit4',
                   'bandit4'
@@ -545,11 +675,24 @@ Host atlas
               [
                 dir(
                   'inhere',
-                  [
-                    dir('maybehere00', [file('.file1', padToSize('not this one', 512), '0644', 'bandit5', 'bandit5')]),
-                    dir('maybehere03', [file('file2', padToSize('executable decoy', 1033), '0755', 'bandit5', 'bandit5')]),
-                    dir('maybehere07', [file('.file2', padToSize(banditPasswords.bandit6, 1033), '0644', 'bandit5', 'bandit5')]),
-                  ],
+                  Array.from({ length: 20 }, (_, dIdx) => {
+                    const dName = `maybehere${String(dIdx).padStart(2, '0')}`;
+                    const children: VfsNode[] = [
+                      file('.file1', binaryNoise(8100 + dIdx, 1033), '0644', 'bandit5', 'bandit5', 'Dec 16 11:00', true),
+                      file('spaces file1', padToSize(deterministicToken(8200 + dIdx, 40), 512), '0644', 'bandit5', 'bandit5'),
+                      file(
+                        '.file2',
+                        dIdx === 7
+                          ? padToSize(banditPasswords.bandit6, 1033)
+                          : padToSize(deterministicToken(8300 + dIdx, 32), dIdx % 2 === 0 ? 1033 : 890),
+                        dIdx === 7 ? '0644' : dIdx % 2 === 0 ? '0755' : '0644',
+                        'bandit5',
+                        'bandit5'
+                      ),
+                      file('.file3', padToSize(deterministicToken(8400 + dIdx, 32), 2048), '0644', 'bandit5', 'bandit5'),
+                    ];
+                    return dir(dName, children, '0755', 'bandit5', 'bandit5');
+                  }),
                   '0755',
                   'bandit5',
                   'bandit5'
@@ -562,9 +705,9 @@ Host atlas
             dir('bandit6', [file('hint.txt', 'Find the file owned by user bandit7, group bandit6, 33 bytes.\n', '0644', 'bandit6', 'bandit6')], '0755', 'bandit6', 'bandit6'),
             dir('bandit7', [file('data.txt', bandit7Lines, '0644', 'bandit7', 'bandit7')], '0755', 'bandit7', 'bandit7'),
             dir('bandit8', [file('data.txt', bandit8Lines, '0644', 'bandit8', 'bandit8')], '0755', 'bandit8', 'bandit8'),
-            dir('bandit9', [file('data.txt', `\x00\xff\x01junk\x00=== ${banditPasswords.bandit10}\x00\x99\xaa\xbbmorebinary\x00=== decoy\x00`, '0644', 'bandit9', 'bandit9', 'Dec 16 11:00', true)], '0755', 'bandit9', 'bandit9'),
+            dir('bandit9', [file('data.txt', bandit9Binary, '0644', 'bandit9', 'bandit9', 'Dec 16 11:00', true)], '0755', 'bandit9', 'bandit9'),
             dir('bandit10', [file('data.txt', 'VGhlIHBhc3N3b3JkIGlzIGR0UjE3M2ZaS2IwY1laWUd6MFk1dHJSN213V0J1Sm9TCg==\n', '0644', 'bandit10', 'bandit10')], '0755', 'bandit10', 'bandit10'),
-            dir('bandit11', [file('data.txt', 'Gur cnffjbeq vf 7k16JArUVv5LxVuJfsSVdbbtaHGlw9D4\n', '0644', 'bandit11', 'bandit11')], '0755', 'bandit11', 'bandit11'),
+            dir('bandit11', [file('data.txt', rot13Text(`The password is ${banditPasswords.bandit12}\n`), '0644', 'bandit11', 'bandit11')], '0755', 'bandit11', 'bandit11'),
             dir('bandit12', [file('data.txt', bandit12Hexdump, '0644', 'bandit12', 'bandit12')], '0755', 'bandit12', 'bandit12'),
             dir('bandit13', [file('sshkey.private', BANDIT14_PRIVATE_KEY, '0600', 'bandit13', 'bandit13')], '0755', 'bandit13', 'bandit13'),
             dir('bandit14', [dir('.ssh', [file('authorized_keys', BANDIT14_PUBLIC_KEY + '\n', '0600', 'bandit14', 'bandit14')], '0700', 'bandit14', 'bandit14'), file('readme', 'Submit the password of bandit14 to port 30000 on localhost.\n', '0644', 'bandit14', 'bandit14')], '0755', 'bandit14', 'bandit14'),
@@ -579,7 +722,7 @@ Host atlas
             dir('bandit23', [file('readme', 'Check /etc/cron.d/cronjob_bandit24 and place an executable script in /var/spool/bandit24/foo.\n', '0644', 'bandit23', 'bandit23')], '0755', 'bandit23', 'bandit23'),
             dir('bandit24', [file('readme', 'Brute-force the 4-digit PIN daemon on localhost port 30002.\n', '0644', 'bandit24', 'bandit24')], '0755', 'bandit24', 'bandit24'),
             dir('bandit25', [file('bandit26.sshkey', BANDIT14_PRIVATE_KEY, '0600', 'bandit25', 'bandit25')], '0755', 'bandit25', 'bandit25'),
-            dir('bandit26', [file('text.txt', '  _                     _ _ _   ____   __\n | |__   __ _ _ __   __| (_) |_|___ \\ / /_\n | \'_ \\ / _` | \'_ \\ / _` | | __| __) | \'_ \\\n | |_) | (_| | | | | (_| | | |_ / __/| (_) |\n |_.__/ \\__,_|_| |_|\\__,_|_|\\__|_____|\\___/\n\nPress v for vi, then :set shell=/bin/bash and :shell (or :e /etc/bandit_pass/bandit26).\n', '0644', 'bandit26', 'bandit26'), file('bandit27-do', '[ELF setuid binary running commands as bandit27]', '4750', 'bandit27', 'bandit26', 'Dec 16 10:00', true)], '0755', 'bandit26', 'bandit26'),
+            dir('bandit26', [file('text.txt', '  _                     _ _ _   ____   __\n | |__   __ _ _ __   __| (_) |_|___ \\ / /_\n | \'_ \\ / _` | \'_ \\ / _` | | __| __) | \'_ \\\n | |_) | (_| | | | | (_| | | |_ / __/| (_) |\n |_.__/ \\__,_|_| |_|\\__,_|_|\\__|_____|\\___/\n', '0644', 'bandit26', 'bandit26'), file('bandit27-do', '[ELF setuid binary running commands as bandit27]', '4750', 'bandit27', 'bandit26', 'Dec 16 10:00', true)], '0755', 'bandit26', 'bandit26'),
             dir('bandit27', [file('readme', 'Clone ssh://bandit27-git@localhost:2220/home/bandit27-git/repo\n', '0644', 'bandit27', 'bandit27')], '0755', 'bandit27', 'bandit27'),
             dir('bandit28', [file('readme', 'Clone ssh://bandit28-git@localhost:2220/home/bandit28-git/repo\n', '0644', 'bandit28', 'bandit28')], '0755', 'bandit28', 'bandit28'),
             dir('bandit29', [file('readme', 'Clone ssh://bandit29-git@localhost:2220/home/bandit29-git/repo\n', '0644', 'bandit29', 'bandit29')], '0755', 'bandit29', 'bandit29'),
