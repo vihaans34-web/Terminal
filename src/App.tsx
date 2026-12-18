@@ -9,6 +9,7 @@ import {
   executeShellInput,
   findUnfetchedDriveFilesInCommand,
   getActiveFrame,
+  recordKnownHostEntry,
   textLine,
 } from './engine/shell';
 import { cloneMachineMap, normalizePath, resolveNode, writeFileAtPath } from './engine/vfs';
@@ -221,6 +222,7 @@ function loadSavedSession(
           })
           .map((t) => ({
             ...t,
+            liveSsh: null,
             stack: t.stack.map((frame) => ({
               ...frame,
               env: {
@@ -255,6 +257,7 @@ function persistSession(tabs: TerminalTab[], activeTabId: string) {
     JSON.stringify({
       tabs: tabs.map((t) => ({
         ...t,
+        liveSsh: null,
         lines: t.lines.length > maxLines ? t.lines.slice(-maxLines) : t.lines,
       })),
       activeTabId,
@@ -846,6 +849,55 @@ export default function App() {
     }));
   };
 
+  const handleCloseLiveSsh = (tabId: string, message?: string) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              liveSsh: null,
+              lines: message ? [...t.lines, textLine(message, 'muted')] : t.lines,
+            }
+          : t
+      )
+    );
+  };
+
+  const handleLiveSshSaveKnownHost = (
+    tabId: string,
+    host: string,
+    ip: string,
+    fingerprint: string
+  ) => {
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (!targetTab) return;
+    const frame = getActiveFrame(targetTab);
+    setMachines((prev) => {
+      const cloned = cloneMachineMap(prev);
+      const targetMachine = cloned[frame.machineId];
+      if (targetMachine) {
+        recordKnownHostEntry(targetMachine, frame.user, host, ip, fingerprint);
+      }
+      return cloned;
+    });
+  };
+
+  const handleLiveSshFallbackSimulated = (tabId: string, originalCommand: string) => {
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (!targetTab) return;
+    const clearedTab: TerminalTab = { ...targetTab, liveSsh: null };
+    if (!originalCommand.trim()) {
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? clearedTab : t)));
+      return;
+    }
+    const outcome = executeShellInput(originalCommand, {
+      machines: machinesRef.current,
+      tab: clearedTab,
+    });
+    setMachines(outcome.machines);
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? outcome.tab : t)));
+  };
+
   if (isCheckingAuth && !profile?.loggedIn) {
     return (
       <main className="min-h-screen w-screen bg-[#0A0D12] text-slate-400 flex items-center justify-center p-6 font-mono text-sm">
@@ -903,6 +955,9 @@ export default function App() {
         onBlenderRender={handleBlenderRender}
         onCloseOpencode={handleCloseOpencode}
         onOpencodeUpdateMachine={handleOpencodeUpdateMachine}
+        onCloseLiveSsh={handleCloseLiveSsh}
+        onLiveSshSaveKnownHost={handleLiveSshSaveKnownHost}
+        onLiveSshFallbackSimulated={handleLiveSshFallbackSimulated}
       />
     </main>
   );

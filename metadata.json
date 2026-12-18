@@ -1,6 +1,6 @@
 {
   "name": "Terminal",
-  "description": "Standalone browser-native terminal emulator with virtual filesystems, POSIX ls -al inspection, and interactive SSH sessions without Linux.",
+  "description": "Browser-native zsh terminal emulator with virtual filesystems, Google Drive mounting, and real WebSocket-to-SSH connections.",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }

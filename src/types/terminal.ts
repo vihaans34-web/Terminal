@@ -156,6 +156,17 @@ export interface EditorState {
   title?: string;
 }
 
+export interface LiveSshSessionRequest {
+  id: string;
+  host: string;
+  port: number;
+  username: string;
+  privateKey?: string;
+  remoteCommand?: string;
+  knownFingerprints?: string[];
+  originalCommand: string;
+}
+
 export interface TerminalTab {
   id: string;
   title: string;
@@ -167,6 +178,7 @@ export interface TerminalTab {
   lastExitCode?: number;
   blenderOpen?: boolean;
   opencodeOpen?: boolean;
+  liveSsh?: LiveSshSessionRequest | null;
 }
 
 export interface VirtualWorldState {

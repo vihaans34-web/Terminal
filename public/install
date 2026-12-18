@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_URL="${TERMINAL_REPO_URL:-https://github.com/vihaans34-web/Terminal.git}"
+INSTALL_DIR="${TERMINAL_INSTALL_DIR:-$HOME/.terminal-app}"
+BIN_DIR="${TERMINAL_BIN_DIR:-$HOME/.local/bin}"
+BIN_NAME="terminal-app"
+BRANCH="${TERMINAL_BRANCH:-main}"
+
+printf 'Installing Terminal from %s...\n' "$REPO_URL"
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    printf 'Error: "%s" is required but not installed.\n' "$1" >&2
+    exit 1
+  fi
+}
+
+require_cmd git
+require_cmd node
+require_cmd npm
+
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [ -z "$NODE_MAJOR" ] || [ "$NODE_MAJOR" -lt 18 ]; then
+  printf 'Error: Node.js 18 or newer is required (found %s).\n' "$(node -v)" >&2
+  exit 1
+fi
+
+if [ -d "$INSTALL_DIR" ]; then
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    printf 'Updating existing installation in %s...\n' "$INSTALL_DIR"
+    git -C "$INSTALL_DIR" fetch origin "$BRANCH"
+    git -C "$INSTALL_DIR" checkout "$BRANCH"
+    git -C "$INSTALL_DIR" pull --ff-only origin "$BRANCH"
+  else
+    printf 'Error: %s already exists and is not a git repository.\n' "$INSTALL_DIR" >&2
+    printf 'Set TERMINAL_INSTALL_DIR to another path and re-run.\n' >&2
+    exit 1
+  fi
+else
+  printf 'Cloning repository into %s...\n' "$INSTALL_DIR"
+  git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
+fi
+
+printf 'Installing dependencies...\n'
+npm --prefix "$INSTALL_DIR" install --legacy-peer-deps
+
+mkdir -p "$BIN_DIR"
+LAUNCHER="$BIN_DIR/$BIN_NAME"
+
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'set -euo pipefail\n'
+  printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
+  cat <<'EOF'
+if [ "${1:-}" = "--update" ]; then
+  git -C "$INSTALL_DIR" pull --ff-only
+  exec npm --prefix "$INSTALL_DIR" install --legacy-peer-deps
+fi
+if [ "${1:-}" = "--uninstall" ]; then
+  printf 'To uninstall, remove %s and %s\n' "$0" "$INSTALL_DIR"
+  exit 0
+fi
+printf 'Starting Terminal on http://localhost:%s\n' "${PORT:-3000}"
+exec npm --prefix "$INSTALL_DIR" run dev
+EOF
+} > "$LAUNCHER"
+
+chmod 755 "$LAUNCHER"
+
+printf '\nTerminal installed successfully!\n'
+printf '  App directory: %s\n' "$INSTALL_DIR"
+printf '  Launcher:      %s\n' "$LAUNCHER"
+printf '\nRun "%s" to start the server (http://localhost:3000).\n' "$BIN_NAME"
+printf 'Tip: run "ALLOW_PRIVATE_SSH=true %s" to allow SSH to localhost or LAN hosts.\n' "$BIN_NAME"
+
+case ":${PATH:-}:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    printf '\nAdd %s to your PATH if "%s" is not found:\n' "$BIN_DIR" "$BIN_NAME"
+    printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+    ;;
+esac

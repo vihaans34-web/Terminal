@@ -25,6 +25,7 @@ import {
 import { runGitCommand } from './git';
 import {
   installOpencodeToVfs,
+  installTerminalAppToVfs,
   isBlenderInstalled,
   isOpencodeInstalled,
   runBlenderCli,
@@ -479,8 +480,60 @@ function addKnownHost(
       };
     }
   }
-  const entry = `${host},${ip} ssh-ed25519 ${fingerprint}\n`;
+  const hostCol = ip && ip !== host ? `${host},${ip}` : host;
+  const entry = `${hostCol} ssh-ed25519 ${fingerprint}\n`;
   writeFileAtPath(machine, `${home}/.ssh/known_hosts`, entry, user, group, true, '0644');
+}
+
+export function recordKnownHostEntry(
+  machine: HostMachine,
+  user: string,
+  host: string,
+  ip: string,
+  fingerprint: string
+): void {
+  const userObj = machine.users[user];
+  const group = userObj?.group || 'staff';
+  const home = userObj?.home || (user === 'root' ? '/root' : `/home/${user}`);
+  addKnownHost(machine, user, group, home, host, ip, fingerprint);
+}
+
+function getKnownFingerprintsForHost(machine: HostMachine, home: string, host: string): string[] {
+  const kh = resolveNode(machine.root, `${home}/.ssh/known_hosts`, true);
+  if (!kh || kh.type !== 'file') return [];
+  const lowerHost = host.toLowerCase();
+  const fps: string[] = [];
+  for (const line of kh.content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 3) continue;
+    const aliases = parts[0].split(',').map((a) => a.toLowerCase());
+    if (aliases.includes(lowerHost)) {
+      fps.push(parts[2]);
+    }
+  }
+  return fps;
+}
+
+function isLocalOrPrivateSshHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === 'local' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  const m172 = lower.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
 }
 
 function getLocalPublicKey(
@@ -2312,6 +2365,16 @@ function runSingleCommand(
         textLine('__install_opencode__', 'muted'),
       ]);
     }
+    if (
+      url.toLowerCase().includes('vihaans34-web.github.io/terminal/install') ||
+      url.toLowerCase().includes('/terminal/install')
+    ) {
+      return ok([
+        textLine('#!/usr/bin/env bash', 'muted'),
+        textLine('echo "Installing Terminal from https://github.com/vihaans34-web/Terminal.git..."', 'default'),
+        textLine('__install_terminal__', 'muted'),
+      ]);
+    }
     return ok([textLine(`<!doctype html><html><body>200 OK (${url})</body></html>`, 'default')]);
   }
 
@@ -2354,6 +2417,30 @@ function runSingleCommand(
                 ),
                 textLine(
                   'Configured model: opencode/big-pickle (Big Pickle) in ~/.config/opencode/opencode.json',
+                  'accent'
+                ),
+              ],
+            };
+            continue;
+          }
+          if (line === '__install_terminal__') {
+            const curFrame = getActiveFrame(curTab);
+            const curMachine = machines[curFrame.machineId];
+            const curUserObj = curMachine.users[curFrame.user];
+            const curHome = curUserObj?.home || `/home/${curFrame.user}`;
+            const curGroup = curUserObj?.group || 'staff';
+            installTerminalAppToVfs(curMachine, curHome, curFrame.user, curGroup);
+            curTab = {
+              ...curTab,
+              lines: [
+                ...curTab.lines,
+                textLine(
+                  `Terminal installed to ${curHome}/.terminal-app (launcher: ${curHome}/.local/bin/terminal-app).`,
+                  'success',
+                  true
+                ),
+                textLine(
+                  'Run "terminal-app" to start the server (or "ALLOW_PRIVATE_SSH=true terminal-app" for local/LAN SSH).',
                   'accent'
                 ),
               ],
@@ -2950,11 +3037,14 @@ function runSingleCommand(
     let explicitUser: string | null = null;
     let explicitPort: number | null = null;
     let explicitIdentity: string | undefined;
+    let forceSimulated = false;
     const positional: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
-      if (a === '-p' && args[i + 1]) {
+      if (a === '--sim' || a === '--virtual') {
+        forceSimulated = true;
+      } else if (a === '-p' && args[i + 1]) {
         explicitPort = parseInt(args[++i], 10) || 22;
       } else if (a.startsWith('-p') && a.length > 2) {
         explicitPort = parseInt(a.slice(2), 10) || 22;
@@ -2971,7 +3061,7 @@ function runSingleCommand(
 
     if (positional.length === 0) {
       return ok([
-        textLine('usage: ssh [-i identity_file] [-l login_name] [-p port] [user@]hostname [command]', 'muted'),
+        textLine('usage: ssh [--sim] [-i identity_file] [-l login_name] [-p port] [user@]hostname [command]', 'muted'),
         textLine('Example: ssh bandit0@bandit.labs.overthewire.org -p 2220', 'muted'),
       ]);
     }
@@ -2994,6 +3084,52 @@ function runSingleCommand(
     const resolvedHostName = matchedConfig?.hostName || parsedHost;
     const requestedPort = explicitPort ?? matchedConfig?.port ?? 22;
     const requestedUser = explicitUser || parsedUser || matchedConfig?.user || frame.user || 'root';
+    const identityFile = explicitIdentity || matchedConfig?.identityFile;
+    const remoteCmd = remoteCmdParts.length > 0 ? remoteCmdParts.join(' ') : undefined;
+
+    const existingSimMachine = findMachineByHost(machines, resolvedHostName, machine);
+    const isBuiltInNonLive =
+      isLocalOrPrivateSshHost(resolvedHostName) ||
+      Boolean(existingSimMachine && existingSimMachine.isCustom);
+
+    if (!forceSimulated && !isBuiltInNonLive && !isOutputCaptured) {
+      let privateKey: string | undefined;
+      const keyCandidates = identityFile
+        ? [normalizePath(identityFile, frame.cwd, home)]
+        : [`${home}/.ssh/id_ed25519`, `${home}/.ssh/id_rsa`];
+      for (const kp of keyCandidates) {
+        const keyNode = resolveNode(machine.root, kp, true);
+        if (keyNode && keyNode.type === 'file' && keyNode.content.includes('PRIVATE KEY')) {
+          privateKey = keyNode.content;
+          break;
+        }
+      }
+
+      const simArgs = args.filter((a) => a !== '--sim' && a !== '--virtual');
+      return {
+        tab: {
+          ...tab,
+          liveSsh: {
+            id: `live-${Date.now()}`,
+            host: resolvedHostName,
+            port: requestedPort,
+            username: requestedUser,
+            privateKey,
+            remoteCommand: remoteCmd,
+            knownFingerprints: getKnownFingerprintsForHost(machine, home, resolvedHostName),
+            originalCommand: `ssh --sim ${simArgs.join(' ')}`,
+          },
+        },
+        output: [
+          textLine(
+            `Opening live SSH session to ${requestedUser}@${resolvedHostName}:${requestedPort}...`,
+            'muted'
+          ),
+        ],
+        success: true,
+      };
+    }
+
     const targetMachine = resolveOrProvisionMachine(
       machines,
       resolvedHostName,
@@ -3019,10 +3155,6 @@ function runSingleCommand(
     if (!targetAccount) {
       return fail(`ssh: user '${targetUser}' is not configured on ${targetMachine.hostname}`);
     }
-
-    const identityFile = explicitIdentity || matchedConfig?.identityFile;
-
-    const remoteCmd = remoteCmdParts.length > 0 ? remoteCmdParts.join(' ') : undefined;
 
     // Skip known_hosts confirmation when connecting via localhost to same virtual node
     const isLocalSwitch = targetMachine.id === machine.id;

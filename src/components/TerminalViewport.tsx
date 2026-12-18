@@ -9,6 +9,7 @@ import {
 import { autocompleteInput, buildPromptSegments, getActiveFrame } from '../engine/shell';
 import { BlenderViewport } from './BlenderViewport';
 import { OpencodeViewport } from './OpencodeViewport';
+import { LiveSshViewport } from './LiveSshViewport';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface TerminalViewportProps {
@@ -40,6 +41,9 @@ interface TerminalViewportProps {
   onBlenderRender: (tabId: string) => void;
   onCloseOpencode: (tabId: string) => void;
   onOpencodeUpdateMachine: (tabId: string, updatedMachine: HostMachine) => void;
+  onCloseLiveSsh: (tabId: string, message?: string) => void;
+  onLiveSshSaveKnownHost: (tabId: string, host: string, ip: string, fingerprint: string) => void;
+  onLiveSshFallbackSimulated: (tabId: string, originalCommand: string) => void;
 }
 
 const TONE_CLASS: Record<SegmentTone, string> = {
@@ -117,6 +121,9 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   onBlenderRender,
   onCloseOpencode,
   onOpencodeUpdateMachine,
+  onCloseLiveSsh,
+  onLiveSshSaveKnownHost,
+  onLiveSshFallbackSimulated,
 }) => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [inputValue, setInputValue] = useState<string>(() =>
@@ -192,10 +199,10 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
         ? ''
         : readDraftMap(STORAGE_KEY_INPUT_DRAFTS)[activeTabId] || '';
     setInputValue(saved);
-    if (!activeTab?.editor && !activeTab?.blenderOpen && !activeTab?.opencodeOpen) {
+    if (!activeTab?.editor && !activeTab?.blenderOpen && !activeTab?.opencodeOpen && !activeTab?.liveSsh) {
       inputRef.current?.focus();
     }
-  }, [activeTabId, activeTab?.editor, activeTab?.blenderOpen, activeTab?.opencodeOpen]);
+  }, [activeTabId, activeTab?.editor, activeTab?.blenderOpen, activeTab?.opencodeOpen, activeTab?.liveSsh]);
 
   useEffect(() => {
     if (!activeTab || activeTab.pendingInteraction?.kind === 'ssh-password') return;
@@ -282,7 +289,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   };
 
   const handleTerminalPaste = (e: React.ClipboardEvent) => {
-    if (activeTab.editor || activeTab.blenderOpen || activeTab.opencodeOpen) return;
+    if (activeTab.editor || activeTab.blenderOpen || activeTab.opencodeOpen || activeTab.liveSsh) return;
     const text = e.clipboardData?.getData('text');
     if (typeof text !== 'string' || text.length === 0) return;
     e.preventDefault();
@@ -290,7 +297,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   };
 
   const handleContainerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (activeTab.editor || activeTab.blenderOpen || activeTab.opencodeOpen) return;
+    if (activeTab.editor || activeTab.blenderOpen || activeTab.opencodeOpen || activeTab.liveSsh) return;
 
     const key = e.key.toLowerCase();
     const selText = window.getSelection()?.toString() || '';
@@ -788,7 +795,7 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           </div>
         )}
 
-      {/* Blender 3D Viewport, OpenCode TUI, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}
+      {/* Blender 3D Viewport, OpenCode TUI, Live SSH PTY, Inline Pager / Vi / Nano, or Plain Terminal Scrollback */}
       {activeTab.blenderOpen ? (
         <BlenderViewport
           onQuit={() => onCloseBlender(activeTab.id)}
@@ -800,6 +807,15 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
           activeTab={activeTab}
           onUpdateMachine={(updated) => onOpencodeUpdateMachine(activeTab.id, updated)}
           onQuit={() => onCloseOpencode(activeTab.id)}
+        />
+      ) : activeTab.liveSsh ? (
+        <LiveSshViewport
+          session={activeTab.liveSsh}
+          onSaveKnownHost={(host, ip, fp) => onLiveSshSaveKnownHost(activeTab.id, host, ip, fp)}
+          onFallbackToSimulated={() =>
+            onLiveSshFallbackSimulated(activeTab.id, activeTab.liveSsh?.originalCommand || '')
+          }
+          onClose={(msg) => onCloseLiveSsh(activeTab.id, msg)}
         />
       ) : activeTab.editor?.mode === 'less' ? (
         (() => {

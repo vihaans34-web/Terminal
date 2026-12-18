@@ -39,6 +39,32 @@ function ensureDirPath(machine: HostMachine, absDir: string, owner = 'root', gro
   }
 }
 
+export function installTerminalAppToVfs(
+  machine: HostMachine,
+  home = '/home/guest',
+  user = 'guest',
+  group = 'staff'
+): void {
+  const installDir = `${home}/.terminal-app`;
+  const binDir = `${home}/.local/bin`;
+  ensureDirPath(machine, installDir, user, group);
+  ensureDirPath(machine, binDir, user, group);
+  ensureDirPath(machine, '/usr/local/bin');
+
+  const launcher = `#!/usr/bin/env bash\n# Terminal launcher (from https://vihaans34-web.github.io/Terminal/install)\nexec npm --prefix "${installDir}" run dev\n`;
+  writeFileAtPath(machine, `${binDir}/terminal-app`, launcher, user, group, false, '0755');
+  writeFileAtPath(machine, '/usr/local/bin/terminal-app', launcher, 'root', 'root', false, '0755');
+  writeFileAtPath(
+    machine,
+    `${installDir}/README.md`,
+    'Terminal\nSource: https://github.com/vihaans34-web/Terminal\nInstaller: https://vihaans34-web.github.io/Terminal/install\n',
+    user,
+    group,
+    false,
+    '0644'
+  );
+}
+
 export function isBlenderInstalled(machine: HostMachine): boolean {
   const binPaths = ['/usr/bin/blender', '/usr/local/bin/blender', '/snap/bin/blender'];
   return binPaths.some((p) => {

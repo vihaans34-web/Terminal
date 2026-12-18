@@ -1,0 +1,678 @@
+/// <reference types="node" />
+import 'dotenv/config';
+import { createHash } from 'crypto';
+import dns from 'dns/promises';
+import express from 'express';
+import http from 'http';
+import { isIP } from 'net';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { Client } from 'ssh2';
+import type {
+  AuthenticationType,
+  ClientChannel,
+  ConnectConfig,
+  PublicKeyAuthMethod,
+} from 'ssh2';
+import { WebSocketServer } from 'ws';
+import type { RawData, WebSocket } from 'ws';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+const ALLOW_PRIVATE_SSH = process.env.ALLOW_PRIVATE_SSH === 'true';
+const MAX_CONCURRENT_SSH = 30;
+const HANDSHAKE_TIMEOUT_MS = 60000;
+
+let activeSshSessions = 0;
+
+interface ConnectPayload {
+  type: 'connect';
+  host: string;
+  port?: number;
+  username: string;
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+  cols?: number;
+  rows?: number;
+  remoteCommand?: string;
+  knownFingerprints?: string[];
+}
+
+interface HostKeyReplyPayload {
+  type: 'hostkey_reply';
+  accepted: boolean;
+}
+
+interface AuthReplyPayload {
+  type: 'auth_reply';
+  cancelled?: boolean;
+  password?: string;
+  responses?: string[];
+}
+
+interface DataPayload {
+  type: 'data';
+  data: string;
+}
+
+interface ResizePayload {
+  type: 'resize';
+  cols: number;
+  rows: number;
+}
+
+interface DisconnectPayload {
+  type: 'disconnect';
+}
+
+type ClientWsMessage =
+  | ConnectPayload
+  | HostKeyReplyPayload
+  | AuthReplyPayload
+  | DataPayload
+  | ResizePayload
+  | DisconnectPayload;
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 127) return true; // Loopback 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // Link-local / Cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // Private 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // Private 192.168.0.0/16
+  if (a === 192 && b === 0 && parts[2] === 0) return true; // IETF protocol 192.0.0.0/24
+  if (a >= 224) return true; // Multicast & reserved 224.0.0.0+
+  return false;
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  const kind = isIP(normalized);
+  if (kind === 4) {
+    return isPrivateOrReservedIpv4(normalized);
+  }
+  if (kind === 6) {
+    if (normalized === '::' || normalized === '::1') return true;
+    if (normalized.startsWith('::ffff:')) {
+      const mapped = normalized.slice('::ffff:'.length);
+      if (isIP(mapped) === 4) return isPrivateOrReservedIpv4(mapped);
+    }
+    if (normalized.startsWith('fe80:') || normalized.startsWith('fc') || normalized.startsWith('fd')) {
+      return true;
+    }
+    if (normalized.startsWith('ff')) return true; // Multicast
+    return false;
+  }
+  return true;
+}
+
+async function resolveAndValidateTarget(
+  rawHost: string,
+  rawPort: number | undefined
+): Promise<{ host: string; resolvedIp: string; port: number; family: 4 | 6 }> {
+  const host = typeof rawHost === 'string' ? rawHost.trim() : '';
+  if (!host || host.length > 253 || !/^[a-zA-Z0-9._:\-[\]]+$/.test(host)) {
+    throw new Error('Invalid SSH hostname.');
+  }
+
+  const cleanHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const lower = cleanHost.toLowerCase();
+  if (
+    !ALLOW_PRIVATE_SSH &&
+    (lower === 'localhost' ||
+      lower.endsWith('.localhost') ||
+      lower.endsWith('.local') ||
+      lower.endsWith('.internal'))
+  ) {
+    throw new Error(
+      `Direct backend SSH to internal/local hostname "${cleanHost}" is restricted. Local/private targets run on the built-in simulated VM unless ALLOW_PRIVATE_SSH=true locally.`
+    );
+  }
+
+  const port = rawPort === undefined ? 22 : Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid SSH port (must be 1–65535).');
+  }
+
+  if (isIP(cleanHost)) {
+    if (!ALLOW_PRIVATE_SSH && isPrivateOrReservedIp(cleanHost)) {
+      throw new Error(
+        `Direct backend SSH to private/loopback IP "${cleanHost}" is restricted in cloud environments.`
+      );
+    }
+    return {
+      host: cleanHost,
+      resolvedIp: cleanHost,
+      port,
+      family: isIP(cleanHost) === 6 ? 6 : 4,
+    };
+  }
+
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(cleanHost, { all: true });
+  } catch {
+    throw new Error(`ssh: Could not resolve hostname ${cleanHost}: Name or service not known`);
+  }
+
+  if (!records || records.length === 0) {
+    throw new Error(`ssh: Could not resolve hostname ${cleanHost}: Name or service not known`);
+  }
+
+  if (!ALLOW_PRIVATE_SSH) {
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        throw new Error(
+          `Direct backend SSH to "${cleanHost}" (${rec.address}) is blocked because it resolves to a private or reserved address.`
+        );
+      }
+    }
+  }
+
+  const preferred = records.find((r) => r.family === 4) || records[0];
+  return {
+    host: cleanHost,
+    resolvedIp: preferred.address,
+    port,
+    family: preferred.family === 6 ? 6 : 4,
+  };
+}
+
+function sendWs(ws: WebSocket, payload: Record<string, unknown>) {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function formatSha256Fingerprint(keyBuf: Buffer): string {
+  const b64 = createHash('sha256').update(keyBuf).digest('base64').replace(/=+$/, '');
+  return `SHA256:${b64}`;
+}
+
+function clampDim(val: unknown, fallback: number, min: number, max: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
+function isSameOriginUpgrade(req: http.IncomingMessage): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
+  try {
+    const originUrl = new URL(originHeader);
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost || req.headers.host;
+    if (!rawHost) return false;
+    const allowedHosts = rawHost
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    return allowedHosts.includes(originUrl.host.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function attachSshWebSocketServer(server: http.Server) {
+  const wss = new WebSocketServer({ server, path: '/api/ssh/ws' });
+
+  wss.on('connection', (ws, req) => {
+    if (!isSameOriginUpgrade(req)) {
+      sendWs(ws, { type: 'error', code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin WebSocket rejected.' });
+      ws.close(1008, 'Origin mismatch');
+      return;
+    }
+
+    let sshClient: Client | null = null;
+    let activeStream: ClientChannel | null = null;
+    let countedSession = false;
+    let closed = false;
+    let currentCols = 80;
+    let currentRows = 24;
+
+    let pendingHostKeyVerify: ((accepted: boolean) => void) | null = null;
+    let pendingAuthResolver: ((reply: AuthReplyPayload) => void) | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (pendingHostKeyVerify) {
+        const fn = pendingHostKeyVerify;
+        pendingHostKeyVerify = null;
+        fn(false);
+      }
+      if (pendingAuthResolver) {
+        const fn = pendingAuthResolver;
+        pendingAuthResolver = null;
+        fn({ type: 'auth_reply', cancelled: true });
+      }
+      if (activeStream) {
+        try {
+          activeStream.close();
+        } catch {
+          // Ignore stream close errors
+        }
+        activeStream = null;
+      }
+      if (sshClient) {
+        try {
+          sshClient.end();
+        } catch {
+          // Ignore client close errors
+        }
+        sshClient = null;
+      }
+      if (countedSession) {
+        countedSession = false;
+        activeSshSessions = Math.max(0, activeSshSessions - 1);
+      }
+    };
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+
+    const requestAuthFromClient = (reqPayload: Record<string, unknown>): Promise<AuthReplyPayload> => {
+      return new Promise((resolve) => {
+        pendingAuthResolver = resolve;
+        sendWs(ws, { type: 'auth_request', ...reqPayload });
+      });
+    };
+
+    const startSshConnection = async (cfg: ConnectPayload) => {
+      if (sshClient) {
+        sendWs(ws, { type: 'error', message: 'An SSH connection is already active on this socket.' });
+        return;
+      }
+      if (activeSshSessions >= MAX_CONCURRENT_SSH) {
+        sendWs(ws, { type: 'error', message: 'Too many active SSH proxy sessions. Try again shortly.' });
+        ws.close(1013, 'Server busy');
+        return;
+      }
+
+      const username = typeof cfg.username === 'string' ? cfg.username.trim() : '';
+      if (!username || username.length > 128 || /[\r\n\0]/.test(username)) {
+        sendWs(ws, { type: 'error', message: 'Invalid SSH username.' });
+        ws.close(1008, 'Invalid username');
+        return;
+      }
+
+      currentCols = clampDim(cfg.cols, 80, 20, 400);
+      currentRows = clampDim(cfg.rows, 24, 5, 200);
+
+      let target: { host: string; resolvedIp: string; port: number; family: 4 | 6 };
+      try {
+        target = await resolveAndValidateTarget(cfg.host, cfg.port);
+      } catch (err) {
+        sendWs(ws, {
+          type: 'error',
+          code: 'TARGET_BLOCKED',
+          message: err instanceof Error ? err.message : 'Unable to resolve SSH host.',
+        });
+        ws.close(1008, 'Target validation failed');
+        return;
+      }
+
+      if (closed || ws.readyState !== ws.OPEN) return;
+
+      activeSshSessions += 1;
+      countedSession = true;
+
+      sendWs(ws, {
+        type: 'status',
+        phase: 'connecting',
+        message: `Connecting to ${target.host} (${target.resolvedIp}) port ${target.port}...`,
+      });
+
+      const knownFingerprints = Array.isArray(cfg.knownFingerprints)
+        ? cfg.knownFingerprints.filter((f): f is string => typeof f === 'string')
+        : [];
+
+      const client = new Client();
+      sshClient = client;
+
+      let triedPublicKey = false;
+      let triedInitialPassword = false;
+      let passwordAttempts = 0;
+      let keyboardAttempts = 0;
+      let authAborted = false;
+
+      const privateKey =
+        typeof cfg.privateKey === 'string' && cfg.privateKey.trim().length > 0
+          ? cfg.privateKey
+          : undefined;
+      const passphrase = typeof cfg.passphrase === 'string' ? cfg.passphrase : undefined;
+      const initialPassword = typeof cfg.password === 'string' ? cfg.password : undefined;
+
+      client.on('keyboard-interactive', (_name, instructions, _lang, prompts, finish) => {
+        if (closed || authAborted) {
+          finish([]);
+          return;
+        }
+        sendWs(ws, { type: 'status', phase: 'authenticating' });
+        void requestAuthFromClient({
+          mode: 'keyboard-interactive',
+          instructions: instructions || '',
+          prompts: prompts.map((p) => ({ prompt: p.prompt, echo: Boolean(p.echo) })),
+        }).then((reply) => {
+          if (reply.cancelled) {
+            authAborted = true;
+            finish([]);
+            return;
+          }
+          if (Array.isArray(reply.responses)) {
+            finish(reply.responses);
+          } else if (typeof reply.password === 'string') {
+            finish(prompts.map(() => reply.password as string));
+          } else {
+            finish(prompts.map(() => ''));
+          }
+        });
+      });
+
+      client.on('ready', () => {
+        if (closed) return;
+        sendWs(ws, {
+          type: 'status',
+          phase: 'connected',
+          message: `Connected to ${username}@${target.host}`,
+        });
+
+        const remoteCmd =
+          typeof cfg.remoteCommand === 'string' && cfg.remoteCommand.trim().length > 0
+            ? cfg.remoteCommand.trim()
+            : null;
+
+        if (remoteCmd) {
+          client.exec(remoteCmd, { pty: { term: 'xterm-256color', cols: currentCols, rows: currentRows } }, (err, stream) => {
+            if (err) {
+              sendWs(ws, { type: 'error', message: err.message });
+              cleanup();
+              ws.close();
+              return;
+            }
+            activeStream = stream;
+            stream.on('data', (chunk: Buffer) => {
+              sendWs(ws, { type: 'data', data: chunk.toString('utf8') });
+            });
+            stream.stderr.on('data', (chunk: Buffer) => {
+              sendWs(ws, { type: 'data', data: chunk.toString('utf8') });
+            });
+            stream.on('close', (code?: number, signal?: string) => {
+              sendWs(ws, { type: 'exit', code, signal });
+              cleanup();
+              ws.close(1000, 'Remote command finished');
+            });
+          });
+          return;
+        }
+
+        client.shell(
+          { term: 'xterm-256color', cols: currentCols, rows: currentRows },
+          (err, stream) => {
+            if (err) {
+              sendWs(ws, { type: 'error', message: err.message });
+              cleanup();
+              ws.close();
+              return;
+            }
+            activeStream = stream;
+            stream.on('data', (chunk: Buffer) => {
+              sendWs(ws, { type: 'data', data: chunk.toString('utf8') });
+            });
+            stream.stderr.on('data', (chunk: Buffer) => {
+              sendWs(ws, { type: 'data', data: chunk.toString('utf8') });
+            });
+            stream.on('close', (code?: number, signal?: string) => {
+              sendWs(ws, { type: 'exit', code, signal });
+              cleanup();
+              ws.close(1000, 'Shell exited');
+            });
+          }
+        );
+      });
+
+      client.on('error', (err: Error & { level?: string; code?: string }) => {
+        if (closed) return;
+        const errCode = err.code || err.level || 'SSH_ERROR';
+        let friendly = err.message;
+        if (err.code === 'ETIMEDOUT' || err.code === 'ENETUNREACH' || err.code === 'ECONNREFUSED') {
+          friendly = `Network connection to ${target.host}:${target.port} failed (${err.code}). ${err.message}`;
+        } else if (err.level === 'client-authentication') {
+          friendly = `Permission denied (${err.message}).`;
+        }
+        sendWs(ws, { type: 'error', code: errCode, message: friendly });
+        cleanup();
+        ws.close();
+      });
+
+      client.on('close', () => {
+        if (!closed) {
+          sendWs(ws, { type: 'status', phase: 'closed', message: `Connection to ${target.host} closed.` });
+          cleanup();
+          ws.close();
+        }
+      });
+
+      const connectConfig: ConnectConfig = {
+        host: target.resolvedIp,
+        port: target.port,
+        username,
+        forceIPv4: target.family === 4,
+        forceIPv6: target.family === 6,
+        tryKeyboard: true,
+        readyTimeout: HANDSHAKE_TIMEOUT_MS,
+        keepaliveInterval: 15000,
+        keepaliveCountMax: 4,
+        hostVerifier: (key: Buffer, verify: (valid: boolean) => void) => {
+          const fingerprint = formatSha256Fingerprint(key);
+          if (knownFingerprints.includes(fingerprint)) {
+            verify(true);
+            return;
+          }
+          sendWs(ws, { type: 'status', phase: 'verifying' });
+          pendingHostKeyVerify = (accepted: boolean) => {
+            if (accepted) {
+              sendWs(ws, {
+                type: 'hostkey_verified',
+                host: target.host,
+                ip: target.resolvedIp,
+                port: target.port,
+                fingerprint,
+              });
+            }
+            verify(accepted);
+          };
+          sendWs(ws, {
+            type: 'hostkey',
+            host: target.host,
+            ip: target.resolvedIp,
+            port: target.port,
+            fingerprint,
+          });
+        },
+        authHandler: (methodsLeft, _partialSuccess, callback) => {
+          const abortAuth = () => {
+            (callback as unknown as (val: false) => void)(false);
+          };
+
+          if (closed || authAborted) {
+            abortAuth();
+            return;
+          }
+
+          if (methodsLeft === null) {
+            if (privateKey && !triedPublicKey) {
+              triedPublicKey = true;
+              const pubMethod: PublicKeyAuthMethod = {
+                type: 'publickey',
+                username,
+                key: privateKey,
+                ...(passphrase ? { passphrase } : {}),
+              };
+              callback(pubMethod);
+              return;
+            }
+            callback({ type: 'none', username });
+            return;
+          }
+
+          if (privateKey && !triedPublicKey && methodsLeft.includes('publickey')) {
+            triedPublicKey = true;
+            const pubMethod: PublicKeyAuthMethod = {
+              type: 'publickey',
+              username,
+              key: privateKey,
+              ...(passphrase ? { passphrase } : {}),
+            };
+            callback(pubMethod);
+            return;
+          }
+
+          if (initialPassword !== undefined && !triedInitialPassword && methodsLeft.includes('password')) {
+            triedInitialPassword = true;
+            passwordAttempts += 1;
+            callback({ type: 'password', username, password: initialPassword });
+            return;
+          }
+
+          if (methodsLeft.includes('password') && passwordAttempts < 3) {
+            passwordAttempts += 1;
+            sendWs(ws, { type: 'status', phase: 'authenticating' });
+            void requestAuthFromClient({
+              mode: 'password',
+              prompt: `${username}@${target.host}'s password: `,
+              attempt: passwordAttempts,
+            }).then((reply) => {
+              if (closed || reply.cancelled || typeof reply.password !== 'string') {
+                authAborted = true;
+                abortAuth();
+                return;
+              }
+              callback({ type: 'password', username, password: reply.password });
+            });
+            return;
+          }
+
+          if (methodsLeft.includes('keyboard-interactive') && keyboardAttempts < 3) {
+            keyboardAttempts += 1;
+            callback('keyboard-interactive' as AuthenticationType);
+            return;
+          }
+
+          abortAuth();
+        },
+      };
+
+      try {
+        client.connect(connectConfig);
+      } catch (err) {
+        sendWs(ws, {
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Failed to initiate SSH connection.',
+        });
+        cleanup();
+        ws.close();
+      }
+    };
+
+    ws.on('message', (raw: RawData) => {
+      let msg: ClientWsMessage;
+      try {
+        msg = JSON.parse(raw.toString('utf8')) as ClientWsMessage;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+
+      switch (msg.type) {
+        case 'connect':
+          void startSshConnection(msg);
+          break;
+        case 'hostkey_reply':
+          if (pendingHostKeyVerify) {
+            const fn = pendingHostKeyVerify;
+            pendingHostKeyVerify = null;
+            fn(Boolean(msg.accepted));
+          }
+          break;
+        case 'auth_reply':
+          if (pendingAuthResolver) {
+            const fn = pendingAuthResolver;
+            pendingAuthResolver = null;
+            fn(msg);
+          }
+          break;
+        case 'data':
+          if (activeStream && typeof msg.data === 'string') {
+            activeStream.write(msg.data);
+          }
+          break;
+        case 'resize':
+          currentCols = clampDim(msg.cols, currentCols, 20, 400);
+          currentRows = clampDim(msg.rows, currentRows, 5, 200);
+          if (activeStream && typeof activeStream.setWindow === 'function') {
+            activeStream.setWindow(currentRows, currentCols, 0, 0);
+          }
+          break;
+        case 'disconnect':
+          cleanup();
+          ws.close(1000, 'Disconnected by user');
+          break;
+      }
+    });
+  });
+}
+
+async function bootstrap() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, sshProxy: true, allowPrivateSsh: ALLOW_PRIVATE_SSH });
+  });
+
+  app.get('/install', (_req, res) => {
+    const installFile = IS_PROD
+      ? path.resolve(__dirname, 'dist', 'install')
+      : path.resolve(__dirname, 'public', 'install');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.sendFile(installFile);
+  });
+
+  const server = http.createServer(app);
+  attachSshWebSocketServer(server);
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
