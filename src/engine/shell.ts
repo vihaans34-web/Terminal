@@ -28,9 +28,11 @@ import {
   installTerminalAppToVfs,
   isBlenderInstalled,
   isOpencodeInstalled,
+  isTerminalAppInstalled,
   runBlenderCli,
   runOpencodeCli,
   runPackageManagerCommand,
+  runTerminalAppCli,
 } from './packages';
 import {
   buildLsListing,
@@ -2383,6 +2385,34 @@ function runSingleCommand(
       return ok([textLine(`zsh ${frame.env.ZSH_VERSION || '5.9'} (${machine.arch}-relayos)`)]);
     }
     if (args[0] === '-c' && args[1]) {
+      if (args[1].includes('__install_terminal__')) {
+        installTerminalAppToVfs(machine, home, frame.user, group);
+        return ok([
+          textLine(
+            `Terminal installed to ${home}/.terminal-app (launcher: ${home}/.local/bin/terminal-app).`,
+            'success',
+            true
+          ),
+          textLine(
+            'Run "terminal-app" to start the server (or "ALLOW_PRIVATE_SSH=true terminal-app" for local/LAN SSH).',
+            'accent'
+          ),
+        ]);
+      }
+      if (args[1].includes('__install_opencode__')) {
+        installOpencodeToVfs(machine, 'curl', home, frame.user, group);
+        return ok([
+          textLine(
+            `OpenCode 0.15.2 installed to ${home}/.opencode/bin/opencode. Run "opencode" to launch.`,
+            'success',
+            true
+          ),
+          textLine(
+            'Configured model: opencode/big-pickle (Big Pickle) in ~/.config/opencode/opencode.json',
+            'accent'
+          ),
+        ]);
+      }
       const res = runShellStatement(args[1], machines, tab);
       return {
         tab: res.tab,
@@ -2587,6 +2617,15 @@ function runSingleCommand(
       }
       return fail(cmd === 'whereis' ? 'opencode:' : `which: no ${target} in (/usr/local/bin:/usr/bin:/bin)`);
     }
+    if (target === 'terminal-app') {
+      if (isTerminalAppInstalled(machine, home)) {
+        const path = resolveNode(machine.root, `${home}/.local/bin/terminal-app`, true)
+          ? `${home}/.local/bin/terminal-app`
+          : '/usr/local/bin/terminal-app';
+        return ok([textLine(cmd === 'whereis' ? `terminal-app: ${path} ${home}/.terminal-app` : path)]);
+      }
+      return fail(cmd === 'whereis' ? 'terminal-app:' : `which: no ${target} in (/usr/local/bin:/usr/bin:/bin)`);
+    }
     if (ALL_COMMANDS.includes(target)) {
       return ok([textLine(`/usr/bin/${target}`)]);
     }
@@ -2615,6 +2654,11 @@ function runSingleCommand(
       };
     }
     return { tab, output: ocRes.lines, success: ocRes.success };
+  }
+
+  if (cmd === 'terminal-app' || cmd === `${home}/.local/bin/terminal-app` || cmd === '/usr/local/bin/terminal-app' || cmd === '~/.local/bin/terminal-app') {
+    const termRes = runTerminalAppCli(args, machine, home);
+    return { tab, output: termRes.lines, success: termRes.success };
   }
 
   if (cmd === 'whoami') return ok([textLine(frame.user, 'default')]);
@@ -3522,6 +3566,8 @@ function runSingleCommand(
         out.push(textLine(isShort ? '/usr/bin/blender' : `${t} is /usr/bin/blender`));
       } else if ((t === 'opencode' || t === 'open-code') && isOpencodeInstalled(machine, home)) {
         out.push(textLine(isShort ? '/usr/local/bin/opencode' : `${t} is /usr/local/bin/opencode`));
+      } else if (t === 'terminal-app' && isTerminalAppInstalled(machine, home)) {
+        out.push(textLine(isShort ? `${home}/.local/bin/terminal-app` : `${t} is ${home}/.local/bin/terminal-app`));
       } else if (ALL_COMMANDS.includes(t)) {
         out.push(textLine(isShort ? `/usr/bin/${t}` : `${t} is /usr/bin/${t}`));
       } else {
@@ -4073,6 +4119,7 @@ export const ALL_COMMANDS = [
   'blender',
   'opencode',
   'open-code',
+  'terminal-app',
   'xxd',
   'gzip',
   'zcat',

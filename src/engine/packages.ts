@@ -65,6 +65,69 @@ export function installTerminalAppToVfs(
   );
 }
 
+export function isTerminalAppInstalled(machine: HostMachine, home?: string): boolean {
+  const binPaths = ['/usr/local/bin/terminal-app', '/usr/bin/terminal-app'];
+  if (home) {
+    binPaths.push(`${home}/.local/bin/terminal-app`);
+  }
+  return binPaths.some((p) => {
+    const n = resolveNode(machine.root, p, true);
+    return n !== null && n.type === 'file';
+  });
+}
+
+export function runTerminalAppCli(
+  args: string[],
+  machine: HostMachine,
+  home: string
+): { lines: TerminalLine[]; success: boolean } {
+  if (!isTerminalAppInstalled(machine, home)) {
+    return {
+      lines: [
+        line("Command 'terminal-app' not found, install it with:", 'error'),
+        line('  curl -fsSL https://vihaans34-web.github.io/Terminal/install | bash', 'accent'),
+      ],
+      success: false,
+    };
+  }
+  const sub = args[0] || '';
+  if (sub === '--help' || sub === '-h') {
+    return {
+      lines: [
+        line('Usage: terminal-app [--update | --uninstall | --help]', 'default'),
+        line('Env:   PORT=3000  ALLOW_PRIVATE_SSH=true', 'muted'),
+      ],
+      success: true,
+    };
+  }
+  if (sub === '--update') {
+    return {
+      lines: [
+        line(`Already up to date in ${home}/.terminal-app`, 'success'),
+      ],
+      success: true,
+    };
+  }
+  if (sub === '--uninstall') {
+    return {
+      lines: [
+        line(`To uninstall, remove ${home}/.local/bin/terminal-app and ${home}/.terminal-app`, 'muted'),
+      ],
+      success: true,
+    };
+  }
+  return {
+    lines: [
+      line('Terminal is already running in this browser session.', 'success'),
+      line(
+        'On macOS/Linux, run "curl -fsSL https://vihaans34-web.github.io/Terminal/install | bash" then "terminal-app" to run the local Node + WebSocket SSH server on http://localhost:3000.',
+        'muted'
+      ),
+    ],
+    success: true,
+  };
+}
+
 export function isBlenderInstalled(machine: HostMachine): boolean {
   const binPaths = ['/usr/bin/blender', '/usr/local/bin/blender', '/snap/bin/blender'];
   return binPaths.some((p) => {

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
 
 REPO_URL="${TERMINAL_REPO_URL:-https://github.com/vihaans34-web/Terminal.git}"
 INSTALL_DIR="${TERMINAL_INSTALL_DIR:-$HOME/.terminal-app}"
-BIN_DIR="${TERMINAL_BIN_DIR:-$HOME/.local/bin}"
+CUSTOM_BIN_DIR="${TERMINAL_BIN_DIR:-}"
+BIN_DIR="${CUSTOM_BIN_DIR:-$HOME/.local/bin}"
 BIN_NAME="terminal-app"
 BRANCH="${TERMINAL_BRANCH:-main}"
 
@@ -16,13 +17,17 @@ require_cmd() {
   fi
 }
 
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 require_cmd git
 require_cmd node
 require_cmd npm
 
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [ -z "$NODE_MAJOR" ] || [ "$NODE_MAJOR" -lt 18 ]; then
-  printf 'Error: Node.js 18 or newer is required (found %s).\n' "$(node -v)" >&2
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+if [ "$NODE_MAJOR" -lt 18 ]; then
+  printf 'Error: Node.js 18 or newer is required (found %s).\n' "$(node -v 2>/dev/null || echo unknown)" >&2
   exit 1
 fi
 
@@ -47,20 +52,28 @@ npm --prefix "$INSTALL_DIR" install --legacy-peer-deps
 
 mkdir -p "$BIN_DIR"
 LAUNCHER="$BIN_DIR/$BIN_NAME"
+QUOTED_INSTALL_DIR="$(shell_quote "$INSTALL_DIR")"
 
 {
   printf '#!/usr/bin/env bash\n'
-  printf 'set -euo pipefail\n'
-  printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
+  printf 'set -eu\n'
+  printf 'INSTALL_DIR=%s\n' "$QUOTED_INSTALL_DIR"
   cat <<'EOF'
-if [ "${1:-}" = "--update" ]; then
-  git -C "$INSTALL_DIR" pull --ff-only
-  exec npm --prefix "$INSTALL_DIR" install --legacy-peer-deps
-fi
-if [ "${1:-}" = "--uninstall" ]; then
-  printf 'To uninstall, remove %s and %s\n' "$0" "$INSTALL_DIR"
-  exit 0
-fi
+case "${1:-}" in
+  --help|-h)
+    printf 'Usage: terminal-app [--update | --uninstall | --help]\n'
+    printf 'Env:   PORT=3000  ALLOW_PRIVATE_SSH=true\n'
+    exit 0
+    ;;
+  --update)
+    git -C "$INSTALL_DIR" pull --ff-only
+    exec npm --prefix "$INSTALL_DIR" install --legacy-peer-deps
+    ;;
+  --uninstall)
+    printf 'To uninstall, remove %s and %s\n' "$0" "$INSTALL_DIR"
+    exit 0
+    ;;
+esac
 printf 'Starting Terminal on http://localhost:%s\n' "${PORT:-3000}"
 exec npm --prefix "$INSTALL_DIR" run dev
 EOF
@@ -68,16 +81,29 @@ EOF
 
 chmod 755 "$LAUNCHER"
 
-printf '\nTerminal installed successfully!\n'
-printf '  App directory: %s\n' "$INSTALL_DIR"
-printf '  Launcher:      %s\n' "$LAUNCHER"
-printf '\nRun "%s" to start the server (http://localhost:3000).\n' "$BIN_NAME"
-printf 'Tip: run "ALLOW_PRIVATE_SSH=true %s" to allow SSH to localhost or LAN hosts.\n' "$BIN_NAME"
-
+LINKED_GLOBAL=""
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;
   *)
-    printf '\nAdd %s to your PATH if "%s" is not found:\n' "$BIN_DIR" "$BIN_NAME"
-    printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+    if [ -z "$CUSTOM_BIN_DIR" ] && [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
+      ln -sf "$LAUNCHER" "/usr/local/bin/$BIN_NAME"
+      LINKED_GLOBAL="/usr/local/bin/$BIN_NAME"
+    fi
     ;;
 esac
+
+printf '\nTerminal installed successfully!\n'
+printf '  App directory: %s\n' "$INSTALL_DIR"
+printf '  Launcher:      %s\n' "$LAUNCHER"
+if [ -n "$LINKED_GLOBAL" ]; then
+  printf '  Linked into:   %s\n' "$LINKED_GLOBAL"
+fi
+
+if [ -n "$LINKED_GLOBAL" ] || case ":${PATH:-}:" in *":$BIN_DIR:"*) true ;; *) false ;; esac; then
+  printf '\nRun "%s" to start the server (http://localhost:3000).\n' "$BIN_NAME"
+else
+  printf '\nRun "%s" to start the server (http://localhost:3000).\n' "$LAUNCHER"
+  printf 'Or add %s to your PATH:\n' "$BIN_DIR"
+  printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+fi
+printf 'Tip: run "ALLOW_PRIVATE_SSH=true %s" to allow SSH to localhost or LAN hosts.\n' "$BIN_NAME"
