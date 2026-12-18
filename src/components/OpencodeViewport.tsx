@@ -1153,7 +1153,7 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
           <span className="text-[var(--oc-muted)] whitespace-nowrap shrink-0">/</span>
           <span className="text-[var(--oc-blue)] truncate">{cwd}</span>
           <span className="text-[var(--oc-muted)] text-xs whitespace-nowrap shrink-0 tabular-nums">
-            v0.15.2
+            v2.15.2
           </span>
         </div>
 

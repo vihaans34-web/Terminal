@@ -170,7 +170,7 @@ export function installOpencodeToVfs(
   ensureDirPath(machine, `${home}/.opencode/bin`, user, group);
   ensureDirPath(machine, `${home}/.config/opencode`, user, group);
 
-  const script = '#!/bin/sh\n# OpenCode 0.15.2 CLI binary\nexec opencode "$@"\n';
+  const script = '#!/bin/sh\n# OpenCode 2.15.2 CLI binary\nexec opencode "$@"\n';
   writeFileAtPath(machine, binPath, script, 'root', 'root', false, '0755');
   writeFileAtPath(machine, '/usr/local/bin/opencode', script, 'root', 'root', false, '0755');
   writeFileAtPath(machine, '/usr/bin/opencode', script, 'root', 'root', false, '0755');
@@ -186,7 +186,7 @@ export function installOpencodeToVfs(
   writeFileAtPath(
     machine,
     '/usr/share/opencode/README.md',
-    'OpenCode 0.15.2\nTerminal-native coding agent & workspace CLI.\n',
+    'OpenCode 2.15.2\nTerminal-native coding agent & workspace CLI.\n',
     'root',
     'root',
     false,
@@ -408,7 +408,7 @@ export function runPackageManagerCommand(
       }
       if (!q || 'opencode'.includes(q) || 'open-code'.includes(q)) {
         results.push(
-          line('opencode/stable 0.15.2-1 relayos64', 'accent', true),
+          line('opencode/stable 2.15.2-1 relayos64', 'accent', true),
           line('  Open-source terminal coding assistant & repository explorer', 'default')
         );
       }
@@ -420,7 +420,7 @@ export function runPackageManagerCommand(
       const hasOpencode = isOpencodeInstalled(machine, home);
       const items: TerminalLine[] = [];
       if (hasBlender) items.push(line('blender/stable,now 4.3.2-1 relayos64 [installed]', 'success'));
-      if (hasOpencode) items.push(line('opencode/stable,now 0.15.2-1 relayos64 [installed]', 'success'));
+      if (hasOpencode) items.push(line('opencode/stable,now 2.15.2-1 relayos64 [installed]', 'success'));
       return {
         lines: [
           line('Listing... Done', 'muted'),
@@ -444,7 +444,7 @@ export function runPackageManagerCommand(
           return {
             lines: [
               line('Reading package lists... Done', 'muted'),
-              line('opencode is already the newest version (0.15.2-1).', 'success'),
+              line('opencode is already the newest version (2.15.2-1).', 'success'),
             ],
             success: true,
           };
@@ -456,10 +456,10 @@ export function runPackageManagerCommand(
             line('Building dependency tree... Done', 'muted'),
             line('The following NEW packages will be installed:', 'default'),
             line('  opencode', 'accent'),
-            line('Get:1 https://packages.relayos.local/dev opencode 0.15.2-1 [24.6 MB]', 'muted'),
-            line('Unpacking opencode (0.15.2-1) ...', 'default'),
-            line('Setting up opencode (0.15.2-1) ...', 'default'),
-            line('Installed OpenCode 0.15.2 to /usr/bin/opencode. Run "opencode" to launch.', 'success', true),
+            line('Get:1 https://packages.relayos.local/dev opencode 2.15.2-1 [24.6 MB]', 'muted'),
+            line('Unpacking opencode (2.15.2-1) ...', 'default'),
+            line('Setting up opencode (2.15.2-1) ...', 'default'),
+            line('Installed OpenCode 2.15.2 to /usr/bin/opencode. Run "opencode" to launch.', 'success', true),
           ],
           success: true,
         };
@@ -501,7 +501,7 @@ export function runPackageManagerCommand(
           return { lines: [line("Package 'opencode' is not installed, so not removed", 'muted')], success: true };
         }
         return {
-          lines: [line('Removing opencode (0.15.2-1) ...', 'default'), line('opencode removed.', 'success')],
+          lines: [line('Removing opencode (2.15.2-1) ...', 'default'), line('opencode removed.', 'success')],
           success: true,
         };
       }
@@ -529,9 +529,9 @@ export function runPackageManagerCommand(
         installOpencodeToVfs(machine, 'brew', home, user, group);
         return {
           lines: [
-            line('==> Downloading https://github.com/anomalyco/opencode/releases/download/v0.15.2/opencode-linux-x64.tar.gz', 'muted'),
+            line('==> Downloading https://github.com/anomalyco/opencode/releases/download/v2.15.2/opencode-linux-x64.tar.gz', 'muted'),
             line('######################################################################## 100.0%', 'default'),
-            line('==> Pouring opencode--0.15.2.tar.gz', 'default'),
+            line('==> Pouring opencode--2.15.2.tar.gz', 'default'),
             line('🍺  opencode was successfully installed! Run "opencode" to launch.', 'success', true),
           ],
           success: true,
@@ -564,7 +564,7 @@ export function runPackageManagerCommand(
     if (sub === 'list') {
       const list: TerminalLine[] = [];
       if (isBlenderInstalled(machine)) list.push(line('blender 4.3.2', 'default'));
-      if (isOpencodeInstalled(machine, home)) list.push(line('opencode 0.15.2', 'default'));
+      if (isOpencodeInstalled(machine, home)) list.push(line('opencode 2.15.2', 'default'));
       return { lines: list, success: true };
     }
     return { lines: [line('Usage: brew [install opencode | install blender | uninstall <pkg> | list]', 'muted')], success: true };
@@ -577,8 +577,8 @@ export function runPackageManagerCommand(
         return {
           lines: [
             line(`added 1 package in 1.2s (${cmd})`, 'default'),
-            line(`${home ? '' : ''}opencode@0.15.2 -> /usr/local/bin/opencode`, 'muted'),
-            line('Installed OpenCode 0.15.2. Run "opencode" to launch.', 'success', true),
+            line(`${home ? '' : ''}opencode@2.15.2 -> /usr/local/bin/opencode`, 'muted'),
+            line('Installed OpenCode 2.15.2. Run "opencode" to launch.', 'success', true),
           ],
           success: true,
         };
@@ -594,7 +594,7 @@ export function runPackageManagerCommand(
     if (sub === 'list' || sub === 'ls') {
       return {
         lines: isOpencodeInstalled(machine, home)
-          ? [line('/usr/local/lib', 'muted'), line('└── opencode-ai@0.15.2', 'default')]
+          ? [line('/usr/local/lib', 'muted'), line('└── opencode-ai@2.15.2', 'default')]
           : [line('/usr/local/lib (empty)', 'muted')],
         success: true,
       };
@@ -608,7 +608,7 @@ export function runPackageManagerCommand(
       return {
         lines: [
           line('Download snap "opencode" (152) from channel "latest/stable"  100%', 'muted'),
-          line('opencode 0.15.2 installed', 'success', true),
+          line('opencode 2.15.2 installed', 'success', true),
         ],
         success: true,
       };
@@ -634,7 +634,7 @@ export function runPackageManagerCommand(
     if (sub === 'list') {
       const snaps: TerminalLine[] = [];
       if (isBlenderInstalled(machine)) snaps.push(line('blender   4.3.2    5421  latest/stable  blenderfoundation✓', 'default'));
-      if (isOpencodeInstalled(machine, home)) snaps.push(line('opencode  0.15.2   152   latest/stable  opencode-ai', 'default'));
+      if (isOpencodeInstalled(machine, home)) snaps.push(line('opencode  2.15.2   152   latest/stable  opencode-ai', 'default'));
       return {
         lines: snaps.length > 0
           ? [line('Name      Version  Rev   Tracking       Publisher', 'muted'), ...snaps]
@@ -651,9 +651,9 @@ export function runPackageManagerCommand(
       installOpencodeToVfs(machine, cmd, home, user, group);
       return {
         lines: [
-          line(`Resolving opencode (0.15.2) via ${cmd}...`, 'muted'),
-          line('Downloading opencode-0.15.2... 100%', 'default'),
-          line('OpenCode 0.15.2 installed to /usr/bin/opencode. Run "opencode" to launch.', 'success', true),
+          line(`Resolving opencode (2.15.2) via ${cmd}...`, 'muted'),
+          line('Downloading opencode-2.15.2... 100%', 'default'),
+          line('OpenCode 2.15.2 installed to /usr/bin/opencode. Run "opencode" to launch.', 'success', true),
         ],
         success: true,
       };
@@ -696,7 +696,7 @@ export function runOpencodeCli(
 
   if (args.includes('--version') || args.includes('-v')) {
     return {
-      lines: [line('opencode 0.15.2', 'default', true)],
+      lines: [line('opencode 2.15.2', 'default', true)],
       success: true,
     };
   }
@@ -704,7 +704,7 @@ export function runOpencodeCli(
   if (args.includes('--help') || args.includes('-h')) {
     return {
       lines: [
-        line('opencode 0.15.2 — terminal workspace coding CLI', 'accent', true),
+        line('opencode 2.15.2 — terminal workspace coding CLI', 'accent', true),
         line('Usage: opencode [path] [options]', 'default'),
         line('  run <message>       Inspect workspace and run a single command', 'muted'),
         line('  models              List configured local profiles', 'muted'),
@@ -773,7 +773,7 @@ export function runOpencodeCli(
   }
 
   return {
-    lines: [line('Launching opencode 0.15.2 interactive TUI...', 'success')],
+    lines: [line('Launching opencode 2.15.2 interactive TUI...', 'success')],
     success: true,
     openTui: true,
   };

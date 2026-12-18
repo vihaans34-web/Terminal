@@ -2363,7 +2363,7 @@ function runSingleCommand(
     if (url.includes('opencode.ai/install') || url.includes('opencode')) {
       return ok([
         textLine('#!/bin/bash', 'muted'),
-        textLine('echo "Downloading opencode 0.15.2..."', 'default'),
+        textLine('echo "Downloading opencode 2.15.2..."', 'default'),
         textLine('__install_opencode__', 'muted'),
       ]);
     }
@@ -2403,7 +2403,7 @@ function runSingleCommand(
         installOpencodeToVfs(machine, 'curl', home, frame.user, group);
         return ok([
           textLine(
-            `OpenCode 0.15.2 installed to ${home}/.opencode/bin/opencode. Run "opencode" to launch.`,
+            `OpenCode 2.15.2 installed to ${home}/.opencode/bin/opencode. Run "opencode" to launch.`,
             'success',
             true
           ),
@@ -2441,7 +2441,7 @@ function runSingleCommand(
               lines: [
                 ...curTab.lines,
                 textLine(
-                  `OpenCode 0.15.2 installed to ${curHome}/.opencode/bin/opencode. Run "opencode" to launch.`,
+                  `OpenCode 2.15.2 installed to ${curHome}/.opencode/bin/opencode. Run "opencode" to launch.`,
                   'success',
                   true
                 ),
