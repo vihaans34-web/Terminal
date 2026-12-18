@@ -75,9 +75,11 @@ const THEMES: Record<OpencodeThemeId, OpencodeTheme> = {
 };
 
 const BASE_MODELS = [
-  { id: 'anthropic/claude-sonnet-4', label: 'claude-sonnet-4', ratePer1k: 0.003 },
-  { id: 'openai/gpt-4.1', label: 'gpt-4.1', ratePer1k: 0.002 },
-  { id: 'google/gemini-2.5-pro', label: 'gemini-2.5-pro', ratePer1k: 0.0018 },
+  { id: 'anthropic/claude-fable-5-2', label: 'claude-fable-5-2', ratePer1k: 0.003 },
+  { id: 'anthropic/claude-sonnet-5-5', label: 'claude-sonnet-5-5', ratePer1k: 0.0025 },
+  { id: 'openai/gpt-6.3-astra', label: 'gpt-6.3-astra', ratePer1k: 0.0025 },
+  { id: 'google/gemini-4-neon', label: 'gemini-4-neon', ratePer1k: 0.0018 },
+  { id: 'google/gemini-helium', label: 'gemini-helium', ratePer1k: 0.0005 },
   { id: 'local/workspace-inspector', label: 'workspace-inspector', ratePer1k: 0 },
 ];
 

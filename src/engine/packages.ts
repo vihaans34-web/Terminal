@@ -194,70 +194,58 @@ export function installOpencodeToVfs(
   );
   const configPath = `${home}/.config/opencode/opencode.json`;
   const existingCfgNode = resolveNode(machine.root, configPath, true);
-  if (manager === 'curl') {
-    let parsedCfg: Record<string, unknown> = {};
-    if (existingCfgNode && existingCfgNode.type === 'file') {
-      try {
-        const parsed = JSON.parse(existingCfgNode.content);
-        if (parsed && typeof parsed === 'object') {
-          parsedCfg = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Ignore invalid existing JSON and rewrite cleanly
+  let parsedCfg: Record<string, unknown> = {};
+  if (existingCfgNode && existingCfgNode.type === 'file') {
+    try {
+      const parsed = JSON.parse(existingCfgNode.content);
+      if (parsed && typeof parsed === 'object') {
+        parsedCfg = parsed as Record<string, unknown>;
       }
+    } catch {
+      // Ignore invalid existing JSON and rewrite cleanly
     }
-    const existingProvider =
-      parsedCfg.provider && typeof parsedCfg.provider === 'object'
-        ? (parsedCfg.provider as Record<string, unknown>)
-        : {};
-    const existingOpencodeProv =
-      existingProvider.opencode && typeof existingProvider.opencode === 'object'
-        ? (existingProvider.opencode as Record<string, unknown>)
-        : {};
-    const existingModels =
-      existingOpencodeProv.models && typeof existingOpencodeProv.models === 'object'
-        ? (existingOpencodeProv.models as Record<string, unknown>)
-        : {};
+  }
+  const existingProvider =
+    parsedCfg.provider && typeof parsedCfg.provider === 'object'
+      ? (parsedCfg.provider as Record<string, unknown>)
+      : {};
+  const existingOpencodeProv =
+    existingProvider.opencode && typeof existingProvider.opencode === 'object'
+      ? (existingProvider.opencode as Record<string, unknown>)
+      : {};
+  const existingModels =
+    existingOpencodeProv.models && typeof existingOpencodeProv.models === 'object'
+      ? (existingOpencodeProv.models as Record<string, unknown>)
+      : {};
 
-    const nextConfig = {
-      $schema: 'https://opencode.ai/config.json',
-      theme: 'dark',
-      autoupdate: true,
-      ...parsedCfg,
-      model: 'opencode/big-pickle',
-      provider: {
-        ...existingProvider,
-        opencode: {
-          ...existingOpencodeProv,
-          models: {
-            ...existingModels,
-            'big-pickle': {
-              name: 'Big Pickle',
-            },
+  const nextConfig = {
+    $schema: 'https://opencode.ai/config.json',
+    theme: 'dark',
+    autoupdate: true,
+    ...parsedCfg,
+    model: 'opencode/big-pickle',
+    provider: {
+      ...existingProvider,
+      opencode: {
+        ...existingOpencodeProv,
+        models: {
+          ...existingModels,
+          'big-pickle': {
+            name: 'Big Pickle (Latest)',
           },
         },
       },
-    };
-    writeFileAtPath(
-      machine,
-      configPath,
-      JSON.stringify(nextConfig, null, 2) + '\n',
-      user,
-      group,
-      false,
-      '0644'
-    );
-  } else if (!existingCfgNode) {
-    writeFileAtPath(
-      machine,
-      configPath,
-      '{\n  "$schema": "https://opencode.ai/config.json",\n  "theme": "dark",\n  "autoupdate": true\n}\n',
-      user,
-      group,
-      false,
-      '0644'
-    );
-  }
+    },
+  };
+  writeFileAtPath(
+    machine,
+    configPath,
+    JSON.stringify(nextConfig, null, 2) + '\n',
+    user,
+    group,
+    false,
+    '0644'
+  );
 }
 
 export function removeOpencodeFromVfs(machine: HostMachine, home = '/home/guest'): boolean {
@@ -737,9 +725,11 @@ export function runOpencodeCli(
     }
     const modelIds = [
       ...(hasBigPickle || configuredModel === 'opencode/big-pickle' ? ['opencode/big-pickle'] : []),
-      'anthropic/claude-sonnet-4',
-      'openai/gpt-4.1',
-      'google/gemini-2.5-pro',
+      'anthropic/claude-fable-5-2',
+      'anthropic/claude-sonnet-5-5',
+      'openai/gpt-6.3-astra',
+      'google/gemini-4-neon',
+      'google/gemini-helium',
       'local/workspace-inspector',
     ];
     return {
@@ -747,7 +737,7 @@ export function runOpencodeCli(
         ...modelIds.map((id) =>
           line(
             `${id === configuredModel ? '* ' : '  '}${id}${
-              id === 'opencode/big-pickle' ? ' (Big Pickle)' : ''
+              id === 'opencode/big-pickle' ? ' (Big Pickle — latest)' : ''
             }${id === configuredModel ? ' [default]' : ''}`,
             id === configuredModel ? 'success' : 'default'
           )
