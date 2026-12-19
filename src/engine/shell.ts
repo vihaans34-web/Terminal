@@ -2360,10 +2360,10 @@ function runSingleCommand(
   if (cmd === 'curl') {
     const url = args.find((a) => !a.startsWith('-'));
     if (!url) return fail('curl: try \'curl --help\' or provide a URL');
-    if (url.includes('opencode.ai/install') || url.includes('opencode')) {
+    if (url.includes('opencode.ai/install') || url.includes('opencode.ai/v2/install') || url.includes('opencode')) {
       return ok([
-        textLine('#!/bin/bash', 'muted'),
-        textLine('echo "Downloading opencode 2.15.2..."', 'default'),
+        textLine('#!/usr/bin/env bash', 'muted'),
+        textLine('echo "Resolving latest OpenCode release (v2.15.2)..."', 'default'),
         textLine('__install_opencode__', 'muted'),
       ]);
     }
@@ -2402,15 +2402,25 @@ function runSingleCommand(
       if (args[1].includes('__install_opencode__')) {
         installOpencodeToVfs(machine, 'curl', home, frame.user, group);
         return ok([
-          textLine(
-            `OpenCode 2.15.2 installed to ${home}/.opencode/bin/opencode. Run "opencode" to launch.`,
-            'success',
-            true
-          ),
-          textLine(
-            'Configured model: opencode/big-pickle (Big Pickle) in ~/.config/opencode/opencode.json',
-            'accent'
-          ),
+          textLine('  ██████╗ ██████╗ ███████╗███╗   ██╗ ██████╗ ██████╗ ██████╗ ███████╗', 'accent', true),
+          textLine(' ██╔═══██╗██╔══██╗██╔════╝████╗  ██║██╔════╝██╔═══██╗██╔══██╗██╔════╝', 'accent', true),
+          textLine(' ██║   ██║██████╔╝█████╗  ██╔██╗ ██║██║     ██║   ██║██║  ██║█████╗  ', 'accent', true),
+          textLine(' ██║   ██║██╔═══╝ ██╔══╝  ██║╚██╗██║██║     ██║   ██║██║  ██║██╔══╝  ', 'accent', true),
+          textLine(' ╚██████╔╝██║     ███████╗██║ ╚████║╚██████╗╚██████╔╝██████╔╝███████╗', 'accent', true),
+          textLine('  ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝', 'accent', true),
+          textLine('', 'default'),
+          textLine('  Platform    linux-x64 (glibc) · Release v2.15.2 (latest)', 'muted'),
+          textLine('  Download    opencode-linux-x64.tar.gz [24.6 MB]  100%  SHA256 verified', 'default'),
+          textLine(`  Binary      ${home}/.opencode/bin/opencode -> /usr/local/bin/opencode`, 'default'),
+          textLine(`  Config      ${home}/.config/opencode/opencode.json`, 'default'),
+          textLine('  Model       opencode/big-pickle (Big Pickle · 200K context · $0.0000)', 'success', true),
+          textLine('  Providers   opencode, anthropic (fable-5-2, sonnet-5-5), openai (gpt-6.3-astra), google (gemini-4-neon)', 'muted'),
+          textLine('', 'default'),
+          textLine('  Get started:', 'default', true),
+          textLine('    opencode                         Launch full interactive TUI', 'accent'),
+          textLine('    opencode run "Explain this dir"  Run a single headless prompt', 'accent'),
+          textLine('    opencode models                  List configured models & defaults', 'accent'),
+          textLine('    /init · @file · !cmd · Tab       Inside TUI: init, attach, shell, Build/Plan', 'muted'),
         ]);
       }
       const res = runShellStatement(args[1], machines, tab);
@@ -2440,15 +2450,25 @@ function runSingleCommand(
               ...curTab,
               lines: [
                 ...curTab.lines,
-                textLine(
-                  `OpenCode 2.15.2 installed to ${curHome}/.opencode/bin/opencode. Run "opencode" to launch.`,
-                  'success',
-                  true
-                ),
-                textLine(
-                  'Configured model: opencode/big-pickle (Big Pickle) in ~/.config/opencode/opencode.json',
-                  'accent'
-                ),
+                textLine('  ██████╗ ██████╗ ███████╗███╗   ██╗ ██████╗ ██████╗ ██████╗ ███████╗', 'accent', true),
+                textLine(' ██╔═══██╗██╔══██╗██╔════╝████╗  ██║██╔════╝██╔═══██╗██╔══██╗██╔════╝', 'accent', true),
+                textLine(' ██║   ██║██████╔╝█████╗  ██╔██╗ ██║██║     ██║   ██║██║  ██║█████╗  ', 'accent', true),
+                textLine(' ██║   ██║██╔═══╝ ██╔══╝  ██║╚██╗██║██║     ██║   ██║██║  ██║██╔══╝  ', 'accent', true),
+                textLine(' ╚██████╔╝██║     ███████╗██║ ╚████║╚██████╗╚██████╔╝██████╔╝███████╗', 'accent', true),
+                textLine('  ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝', 'accent', true),
+                textLine('', 'default'),
+                textLine('  Platform    linux-x64 (glibc) · Release v2.15.2 (latest)', 'muted'),
+                textLine('  Download    opencode-linux-x64.tar.gz [24.6 MB]  100%  SHA256 verified', 'default'),
+                textLine(`  Binary      ${curHome}/.opencode/bin/opencode -> /usr/local/bin/opencode`, 'default'),
+                textLine(`  Config      ${curHome}/.config/opencode/opencode.json`, 'default'),
+                textLine('  Model       opencode/big-pickle (Big Pickle · 200K context · $0.0000)', 'success', true),
+                textLine('  Providers   opencode, anthropic (fable-5-2, sonnet-5-5), openai (gpt-6.3-astra), google (gemini-4-neon)', 'muted'),
+                textLine('', 'default'),
+                textLine('  Get started:', 'default', true),
+                textLine('    opencode                         Launch full interactive TUI', 'accent'),
+                textLine('    opencode run "Explain this dir"  Run a single headless prompt', 'accent'),
+                textLine('    opencode models                  List configured models & defaults', 'accent'),
+                textLine('    /init · @file · !cmd · Tab       Inside TUI: init, attach, shell, Build/Plan', 'muted'),
               ],
             };
             continue;

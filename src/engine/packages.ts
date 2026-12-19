@@ -272,7 +272,9 @@ function isOpencodePackageName(raw: string | undefined): boolean {
     clean === 'opencode' ||
     clean === 'open-code' ||
     clean === 'opencode-ai' ||
+    clean === '@opencode/cli' ||
     clean === 'anomalyco/tap/opencode' ||
+    clean === 'anomalyco/tap/opencode-v2' ||
     clean === 'sst/tap/opencode'
   );
 }
@@ -692,12 +694,22 @@ export function runOpencodeCli(
   if (args.includes('--help') || args.includes('-h')) {
     return {
       lines: [
-        line('opencode 2.15.2 — terminal workspace coding CLI', 'accent', true),
-        line('Usage: opencode [path] [options]', 'default'),
-        line('  run <message>       Inspect workspace and run a single command', 'muted'),
-        line('  models              List configured local profiles', 'muted'),
+        line('opencode 2.15.2 — open source terminal coding agent', 'accent', true),
+        line('Usage: opencode [path] [command] [options]', 'default'),
+        line('', 'default'),
+        line('Commands:', 'default', true),
+        line('  run <prompt>        Execute a prompt non-interactively with workspace tools', 'muted'),
+        line('  models              List configured providers, models, and active default', 'muted'),
+        line('  -m, --model <id>    Override model for this invocation', 'muted'),
         line('  -v, --version       Print version and exit', 'muted'),
         line('  -h, --help          Show this help message', 'muted'),
+        line('', 'default'),
+        line('Examples:', 'default', true),
+        line('  opencode                               Launch interactive TUI', 'accent'),
+        line('  opencode run "Explain package.json"    One-shot headless inspection', 'accent'),
+        line('  opencode models                        Verify Big Pickle & latest models', 'accent'),
+        line('', 'default'),
+        line('Inside the TUI: /init · /models · /agents · /grep · /undo · /redo · Tab · Ctrl+P', 'muted'),
       ],
       success: true,
     };
@@ -737,7 +749,7 @@ export function runOpencodeCli(
         ...modelIds.map((id) =>
           line(
             `${id === configuredModel ? '* ' : '  '}${id}${
-              id === 'opencode/big-pickle' ? ' (Big Pickle — latest)' : ''
+              id === 'opencode/big-pickle' ? ' (Big Pickle — latest · 200K · $0.0000)' : ''
             }${id === configuredModel ? ' [default]' : ''}`,
             id === configuredModel ? 'success' : 'default'
           )
@@ -750,13 +762,48 @@ export function runOpencodeCli(
 
   if (args[0] === 'run') {
     const promptText = args.slice(1).join(' ').trim();
+    const cfgNode = resolveNode(machine.root, `${home}/.config/opencode/opencode.json`, true);
+    let activeModel = 'opencode/big-pickle';
+    if (cfgNode && cfgNode.type === 'file') {
+      try {
+        const parsed = JSON.parse(cfgNode.content) as { model?: string };
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          activeModel = parsed.model.trim();
+        }
+      } catch {
+        // Keep default model
+      }
+    }
     const cwdNode = resolveNode(machine.root, cwd, true);
-    const entries = cwdNode && cwdNode.type === 'dir' ? Object.keys(cwdNode.children).sort() : [];
+    const childNodes = cwdNode && cwdNode.type === 'dir' ? Object.values(cwdNode.children).sort((a, b) => a.name.localeCompare(b.name)) : [];
+    const fileCount = childNodes.filter((n) => n.type === 'file').length;
+    const dirCount = childNodes.filter((n) => n.type === 'dir').length;
+    const entryNames = childNodes.map((n) => `${n.name}${n.type === 'dir' ? '/' : ''}`);
+
+    const readLines: TerminalLine[] = [];
+    const mentioned = Array.from(promptText.matchAll(/@?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)/g)).map((m) => m[1]);
+    for (const ref of mentioned.slice(0, 3)) {
+      const targetPath = normalizePath(ref, cwd, home);
+      const node = resolveNode(machine.root, targetPath, true);
+      if (node && node.type === 'file') {
+        const lineCount = node.content.split('\n').length;
+        readLines.push(line(`  ↳ read   ${ref} (${lineCount} lines, ${node.content.length} B)`, 'muted'));
+      }
+    }
+
     return {
       lines: [
-        line(`> ${promptText || '(no prompt)'}`, 'accent'),
-        line(`Workspace: ${cwd} (${entries.length} items: ${entries.slice(0, 8).join(', ') || 'empty'})`, 'muted'),
-        line('Tip: run "opencode" without arguments to open the interactive TUI (/init, /files, /read).', 'default'),
+        line(`opencode · ${activeModel} · Build`, 'muted'),
+        line(`> ${promptText || 'Inspect current workspace'}`, 'accent', true),
+        line(`  ↳ glob   ${cwd}/* (${dirCount} dirs, ${fileCount} files)`, 'muted'),
+        ...readLines,
+        line(
+          `Entries: ${entryNames.slice(0, 12).join('  ') || '(empty directory)'}${
+            entryNames.length > 12 ? `  (+${entryNames.length - 12} more)` : ''
+          }`,
+          'default'
+        ),
+        line('Run "opencode" for full TUI diffs, @file pinning, !shell, /init, /agents, and /undo.', 'muted'),
       ],
       success: true,
     };

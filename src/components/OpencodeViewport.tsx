@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { HostMachine, TerminalTab, VfsNode } from '../types/terminal';
+import { HostMachine, TerminalTab, VfsDirectory, VfsNode } from '../types/terminal';
 import { executeShellInput, getActiveFrame } from '../engine/shell';
-import { normalizePath, resolveNode, resolveParentDir, writeFileAtPath } from '../engine/vfs';
+import { getCurrentTimestamp, isDriveNodePath, normalizePath, resolveNode, resolveParentDir, writeFileAtPath } from '../engine/vfs';
+import { runLocalOpencodePrompt } from '../engine/opencodeLocal';
 
 export type OpencodeThemeId = 'default' | 'tokyonight' | 'catppuccin';
 export type OpencodeMode = 'build' | 'plan';
@@ -108,6 +109,7 @@ interface TimelineItem {
   diffLines?: DiffLine[];
   additions?: number;
   deletions?: number;
+  commands?: string[];
   timestamp: string;
 }
 
@@ -143,15 +145,51 @@ interface OpencodeViewportProps {
 }
 
 const SLASH_COMMANDS = [
-  { cmd: '/models', desc: 'Select or inspect active model' },
-  { cmd: '/sessions', desc: 'List, switch, or create session' },
   { cmd: '/init', desc: 'Analyze directory and write AGENTS.md' },
+  { cmd: '/models', desc: 'Select or inspect active model' },
+  { cmd: '/agents', desc: 'Show Build & Plan agent permissions' },
+  { cmd: '/grep', desc: 'Search text across workspace files' },
+  { cmd: '/sessions', desc: 'List, switch, or create session' },
+  { cmd: '/new', desc: 'Start a fresh session in current folder' },
+  { cmd: '/compact', desc: 'Summarize and compact timeline context' },
   { cmd: '/themes', desc: 'Switch TUI theme (default, tokyonight, catppuccin)' },
   { cmd: '/undo', desc: 'Revert last file edit in workspace' },
   { cmd: '/redo', desc: 'Re-apply last reverted file edit' },
   { cmd: '/clear', desc: 'Clear current timeline' },
   { cmd: '/help', desc: 'Show OpenCode shortcuts and commands' },
   { cmd: '/exit', desc: 'Exit OpenCode and return to terminal' },
+];
+
+const OPENCODE_WORDMARK = [
+  '██████╗ ██████╗ ███████╗███╗   ██╗ ██████╗ ██████╗ ██████╗ ███████╗',
+  '██╔══██╗██╔══██╗██╔════╝████╗  ██║██╔════╝██╔═══██╗██╔══██╗██╔════╝',
+  '██║  ██║██████╔╝█████╗  ██╔██╗ ██║██║     ██║   ██║██║  ██║█████╗  ',
+  '██║  ██║██╔═══╝ ██╔══╝  ██║╚██╗██║██║     ██║   ██║██║  ██║██╔══╝  ',
+  '██████╔╝██║     ███████╗██║ ╚████║╚██████╗╚██████╔╝██████╔╝███████╗',
+  '╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝',
+].join('\n');
+
+const QUICK_START_EXAMPLES = [
+  {
+    cmd: 'build a todo app',
+    label: 'Build a multi-file web app',
+    desc: 'Generate todo-app/ (HTML, CSS, JS) with inline diffs & /undo',
+  },
+  {
+    cmd: '/init',
+    label: 'Initialize project context',
+    desc: 'Scan directory and generate AGENTS.md with inline diff',
+  },
+  {
+    cmd: 'scaffold python my-cli',
+    label: 'Scaffold a Python CLI',
+    desc: 'Create main.py, utils.py, and README.md in my-cli/',
+  },
+  {
+    cmd: '!ls -al',
+    label: 'Inspect directory inline',
+    desc: 'Run a shell command directly and attach output to session',
+  },
 ];
 
 const STORAGE_KEY_OPENCODE = 'opencode_tui_workspace_v1';
@@ -230,32 +268,51 @@ function collectVfsFiles(
   return results;
 }
 
-function createFreshSession(cwd: string, hostName: string, fileCount: number): OpencodeSession {
+function ensureParentDirs(root: VfsDirectory, absPath: string, owner: string, group: string): string | null {
+  if (isDriveNodePath(root, absPath)) {
+    return `cannot modify '${absPath}': Read-only file system (Google Drive mounted read-only)`;
+  }
+  const parts = absPath.split('/').filter(Boolean);
+  if (parts.length <= 1) return null;
+  let curr: VfsDirectory = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    const existing = curr.children[seg];
+    if (!existing) {
+      const nextDir: VfsDirectory = {
+        type: 'dir',
+        name: seg,
+        mode: '0755',
+        owner,
+        group,
+        mtime: getCurrentTimestamp(),
+        children: {},
+      };
+      curr.children[seg] = nextDir;
+      curr = nextDir;
+    } else if (existing.type === 'dir') {
+      if (existing.isDrive) {
+        return `cannot modify '${absPath}': Read-only file system (Google Drive mounted read-only)`;
+      }
+      curr = existing;
+    } else {
+      return `cannot create directory '${seg}' inside '${absPath}': Not a directory`;
+    }
+  }
+  return null;
+}
+
+function createFreshSession(cwd: string, hostName: string, _fileCount: number): OpencodeSession {
   return {
     id: `sess-${Date.now().toString(36)}`,
     title: `${cwd === '/' ? '/' : cwd.split('/').pop() || cwd} (${hostName})`,
     updatedAt: nowTime(),
-    tokens: 340,
-    cost: 0.001,
+    tokens: 0,
+    cost: 0,
     modifiedFiles: [],
     undoStack: [],
     redoStack: [],
-    items: [
-      {
-        id: 'welcome-tool',
-        kind: 'tool',
-        toolName: 'list',
-        toolTarget: cwd,
-        toolOutput: `Indexed ${fileCount} entry(ies) in ${cwd}`,
-        timestamp: nowTime(),
-      },
-      {
-        id: 'welcome-msg',
-        kind: 'assistant',
-        text: `Ready in ${cwd}. Use /init to generate AGENTS.md, @file to reference files, !cmd for shell commands, Tab to switch Build/Plan, or Ctrl+P for the command palette.`,
-        timestamp: nowTime(),
-      },
-    ],
+    items: [],
   };
 }
 
@@ -699,6 +756,96 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
       return;
     }
 
+    if (raw === '/new') {
+      createNewSession();
+      return;
+    }
+
+    if (raw === '/compact') {
+      updateActiveSession((s) => ({
+        ...s,
+        tokens: Math.min(s.tokens, Math.max(120, Math.round(s.tokens * 0.25))),
+        items: [
+          {
+            id: `compact-${Date.now()}`,
+            kind: 'tool',
+            toolName: 'compact',
+            toolTarget: `${s.items.length} message(s)`,
+            toolOutput: `Compacted session history in ${cwd}. Modified files tracked: ${s.modifiedFiles.length}.`,
+            timestamp: nowTime(),
+          },
+        ],
+      }));
+      return;
+    }
+
+    if (raw === '/agents') {
+      updateActiveSession((s) => ({
+        ...s,
+        items: [
+          ...s.items,
+          userItem,
+          {
+            id: `agents-${Date.now()}`,
+            kind: 'assistant',
+            text: [
+              `Active agent mode: ${mode.toUpperCase()} (press Tab to toggle)`,
+              `  ● build   Full tool access: read, glob, grep, bash, write, edit, undo/redo`,
+              `  ○ plan    Read-only exploration: read, glob, grep, bash (no file writes)`,
+            ].join('\n'),
+            timestamp: nowTime(),
+          },
+        ],
+      }));
+      return;
+    }
+
+    if (raw === '/grep' || raw.startsWith('/grep ')) {
+      const needle = raw.slice('/grep'.length).trim();
+      if (!needle) {
+        updateActiveSession((s) => ({
+          ...s,
+          items: [
+            ...s.items,
+            userItem,
+            { id: `grep-err-${Date.now()}`, kind: 'error', text: 'Usage: /grep <pattern>', timestamp: nowTime() },
+          ],
+        }));
+        return;
+      }
+      const lowerNeedle = needle.toLowerCase();
+      const hits: string[] = [];
+      for (const rel of vfsFiles) {
+        if (rel.endsWith('/')) continue;
+        const abs = normalizePath(rel, cwd, home);
+        const node = resolveNode(machine.root, abs, true);
+        if (node && node.type === 'file') {
+          const lines = node.content.split('\n');
+          lines.forEach((ln, idx) => {
+            if (hits.length < 30 && ln.toLowerCase().includes(lowerNeedle)) {
+              hits.push(`${rel}:${idx + 1}  ${ln.trim().slice(0, 120)}`);
+            }
+          });
+        }
+      }
+      updateActiveSession((s) => ({
+        ...s,
+        items: [
+          ...s.items,
+          userItem,
+          {
+            id: `grep-${Date.now()}`,
+            kind: 'tool',
+            toolName: 'grep',
+            toolTarget: `"${needle}" in ${cwd}`,
+            toolOutput: hits.length > 0 ? hits.join('\n') : `No matches for "${needle}" in ${cwd}`,
+            timestamp: nowTime(),
+          },
+        ],
+      }));
+      return;
+    }
+
     if (raw === '/undo') {
       updateActiveSession((s) => ({ ...s, items: [...s.items, userItem] }));
       runUndo();
@@ -890,13 +1037,86 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
       return;
     }
 
-    // Reference `@file` tokens from VFS
-    const mentionedRefs = Array.from(raw.matchAll(/@([^\s]+)/g)).map((m) => m[1]);
-    const toolItems: TimelineItem[] = [];
-    const readSummaries: string[] = [];
+    // Handle standalone `@file` or `@dir` clicks (e.g., from Modified Files sidebar) instantaneously
+    if (/^@[^\s]+$/.test(raw)) {
+      const cleanRef = raw.slice(1).replace(/\/$/, '');
+      const abs = normalizePath(cleanRef, cwd, home);
+      const node = resolveNode(machine.root, abs, true);
+      if (node && node.type === 'file') {
+        const preview = node.content.split('\n').slice(0, 60).join('\n').trimEnd();
+        updateActiveSession((s) => ({
+          ...s,
+          updatedAt: nowTime(),
+          items: [
+            ...s.items,
+            userItem,
+            {
+              id: `read-${Date.now()}-${cleanRef}`,
+              kind: 'tool',
+              toolName: 'read',
+              toolTarget: cleanRef,
+              toolOutput: preview || '(empty file)',
+              timestamp: nowTime(),
+            },
+          ],
+        }));
+      } else if (node && node.type === 'dir') {
+        const entries = Object.keys(node.children).sort();
+        updateActiveSession((s) => ({
+          ...s,
+          updatedAt: nowTime(),
+          items: [
+            ...s.items,
+            userItem,
+            {
+              id: `list-${Date.now()}-${cleanRef}`,
+              kind: 'tool',
+              toolName: 'list',
+              toolTarget: cleanRef,
+              toolOutput: entries.join('  ') || '(empty directory)',
+              timestamp: nowTime(),
+            },
+          ],
+        }));
+      } else {
+        updateActiveSession((s) => ({
+          ...s,
+          items: [
+            ...s.items,
+            userItem,
+            {
+              id: `err-${Date.now()}-${cleanRef}`,
+              kind: 'error',
+              text: `File not found in VFS: ${cleanRef}`,
+              timestamp: nowTime(),
+            },
+          ],
+        }));
+      }
+      return;
+    }
 
-    for (const ref of mentionedRefs) {
-      const cleanRef = ref.replace(/\/$/, '');
+    // Reference `@file` tokens and explicitly mentioned existing files from VFS
+    const mentionedRefs = new Set<string>(
+      Array.from(raw.matchAll(/@([^\s]+)/g)).map((m) => m[1].replace(/\/$/, ''))
+    );
+    const bareFileMatches = Array.from(
+      raw.matchAll(/\b([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*\.[a-zA-Z0-9]{1,8})\b/g)
+    ).map((m) => m[1]);
+    for (const candidate of bareFileMatches) {
+      if (mentionedRefs.size >= 8) break;
+      if (mentionedRefs.has(candidate)) continue;
+      const absCandidate = normalizePath(candidate, cwd, home);
+      const node = resolveNode(machine.root, absCandidate, true);
+      if (node && node.type === 'file') {
+        mentionedRefs.add(candidate);
+      }
+    }
+
+    const toolItems: TimelineItem[] = [];
+    const attachedFiles: Array<{ path: string; content: string }> = [];
+
+    for (const cleanRef of mentionedRefs) {
       const abs = normalizePath(cleanRef, cwd, home);
       const node = resolveNode(machine.root, abs, true);
       if (node && node.type === 'file') {
@@ -909,7 +1129,7 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
           toolOutput: preview || '(empty file)',
           timestamp: nowTime(),
         });
-        readSummaries.push(`Read \`${cleanRef}\` (${node.content.length} bytes).`);
+        attachedFiles.push({ path: cleanRef, content: node.content.slice(0, 16000) });
       } else if (node && node.type === 'dir') {
         const entries = Object.keys(node.children).sort();
         toolItems.push({
@@ -920,7 +1140,6 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
           toolOutput: entries.join('  ') || '(empty directory)',
           timestamp: nowTime(),
         });
-        readSummaries.push(`Listed \`${cleanRef}/\` (${entries.length} items).`);
       } else {
         toolItems.push({
           id: `err-${Date.now()}-${cleanRef}`,
@@ -931,62 +1150,215 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
       }
     }
 
-    // Check if user requested creating/updating a note or sample file in Build mode
-    const writeMatch = raw.match(/^(?:create|write)\s+([^\s]+)(?:\s+(?:with|:)\s+(.+))?$/i);
-    if (writeMatch && mode === 'build') {
-      const targetName = writeMatch[1].replace(/^@/, '');
-      const body = writeMatch[2] || `# ${targetName}\nCreated by OpenCode in ${cwd}\n`;
-      const absTarget = normalizePath(targetName, cwd, home);
-      updateActiveSession((s) => ({ ...s, items: [...s.items, userItem] }));
-      applyFileWriteWithDiff(absTarget, body, 'write', `Applied change to \`${targetName}\` in **Build** mode.`);
-      return;
-    }
-
-    // Default inspection response
     const cwdNode = resolveNode(machine.root, cwd, true);
-    const dirEntries = cwdNode && cwdNode.type === 'dir' ? Object.keys(cwdNode.children).sort() : [];
-    if (toolItems.length === 0) {
-      toolItems.push({
-        id: `glob-${Date.now()}`,
-        kind: 'tool',
-        toolName: 'glob',
-        toolTarget: `${cwd}/*`,
-        toolOutput: dirEntries.slice(0, 14).join('  ') || '(empty directory)',
-        timestamp: nowTime(),
+    const dirEntries =
+      cwdNode && cwdNode.type === 'dir' ? Object.keys(cwdNode.children).sort() : [];
+
+    const result = runLocalOpencodePrompt({
+      raw,
+      mode,
+      cwd,
+      dirEntries,
+      attachedFiles,
+    });
+
+    const newItems: TimelineItem[] = [];
+    const newUndoActions: UndoAction[] = [];
+    const newModifiedMap = new Map<string, ModifiedFileRecord>();
+    let didMutateMachine = false;
+    let outputChars = result.summary.length;
+
+    const cloned =
+      result.actions.length > 0
+        ? (JSON.parse(JSON.stringify(machine)) as HostMachine)
+        : null;
+
+    for (let idx = 0; idx < result.actions.length; idx++) {
+      const act = result.actions[idx];
+      if (!cloned || !act.path) continue;
+      const absPath = normalizePath(act.path, cwd, home);
+      const relLabel = absPath.startsWith(cwd + '/')
+        ? absPath.slice(cwd.length + 1)
+        : cwd === '/'
+        ? absPath.slice(1)
+        : absPath;
+
+      const withinCwd = absPath === cwd || absPath.startsWith(cwd === '/' ? '/' : cwd + '/');
+      if (!withinCwd && !act.path.startsWith('/')) {
+        newItems.push({
+          id: `err-scope-${Date.now()}-${idx}`,
+          kind: 'error',
+          text: `Skipped path outside ${cwd}: ${act.path}`,
+          timestamp: nowTime(),
+        });
+        continue;
+      }
+
+      if (act.type === 'mkdir') {
+        const dirErr = ensureParentDirs(
+          cloned.root,
+          `${absPath.replace(/\/$/, '')}/.keep`,
+          frame.user,
+          group
+        );
+        if (dirErr) {
+          newItems.push({
+            id: `err-dir-${Date.now()}-${idx}`,
+            kind: 'error',
+            text: dirErr,
+            timestamp: nowTime(),
+          });
+          continue;
+        }
+        didMutateMachine = true;
+        newItems.push({
+          id: `tool-mkdir-${Date.now()}-${idx}`,
+          kind: 'tool',
+          toolName: 'mkdir',
+          toolTarget: relLabel,
+          toolOutput: `Created directory ${relLabel}/`,
+          timestamp: nowTime(),
+        });
+        continue;
+      }
+
+      const prevNode = resolveNode(cloned.root, absPath, true);
+      const beforeContent = prevNode && prevNode.type === 'file' ? prevNode.content : null;
+
+      if (act.type === 'delete') {
+        if (isDriveNodePath(cloned.root, absPath)) {
+          newItems.push({
+            id: `err-ro-${Date.now()}-${idx}`,
+            kind: 'error',
+            text: `cannot delete '${absPath}': Read-only file system`,
+            timestamp: nowTime(),
+          });
+          continue;
+        }
+        if (beforeContent === null) {
+          newItems.push({
+            id: `err-missing-${Date.now()}-${idx}`,
+            kind: 'error',
+            text: `File not found: ${relLabel}`,
+            timestamp: nowTime(),
+          });
+          continue;
+        }
+        const pInfo = resolveParentDir(cloned.root, absPath);
+        if (pInfo) {
+          delete pInfo.parent.children[pInfo.name];
+          didMutateMachine = true;
+          const diff = computeInlineDiff(beforeContent, null);
+          newUndoActions.push({ absPath, beforeContent, afterContent: null });
+          newModifiedMap.set(relLabel, {
+            path: relLabel,
+            additions: diff.additions,
+            deletions: diff.deletions,
+          });
+          newItems.push(
+            {
+              id: `tool-del-${Date.now()}-${idx}`,
+              kind: 'tool',
+              toolName: 'delete',
+              toolTarget: relLabel,
+              toolOutput: `Deleted ${relLabel} (+${diff.additions} / -${diff.deletions})`,
+              timestamp: nowTime(),
+            },
+            {
+              id: `diff-del-${Date.now()}-${idx}`,
+              kind: 'diff',
+              filePath: relLabel,
+              diffLines: diff.lines,
+              additions: diff.additions,
+              deletions: diff.deletions,
+              timestamp: nowTime(),
+            }
+          );
+        }
+        continue;
+      }
+
+      const nextContent = act.content ?? '';
+      outputChars += nextContent.length;
+      const dirErr = ensureParentDirs(cloned.root, absPath, frame.user, group);
+      if (dirErr) {
+        newItems.push({
+          id: `err-dir-${Date.now()}-${idx}`,
+          kind: 'error',
+          text: dirErr,
+          timestamp: nowTime(),
+        });
+        continue;
+      }
+
+      const writeErr = writeFileAtPath(cloned, absPath, nextContent, frame.user, group, false, '0644');
+      if (writeErr) {
+        newItems.push({
+          id: `err-wr-${Date.now()}-${idx}`,
+          kind: 'error',
+          text: writeErr,
+          timestamp: nowTime(),
+        });
+        continue;
+      }
+
+      didMutateMachine = true;
+      const diff = computeInlineDiff(beforeContent, nextContent);
+      newUndoActions.push({ absPath, beforeContent, afterContent: nextContent });
+      newModifiedMap.set(relLabel, {
+        path: relLabel,
+        additions: diff.additions,
+        deletions: diff.deletions,
       });
-    }
-
-    const replyText =
-      mode === 'plan'
-        ? `[Plan] Analyzed ${cwd} (${dirEntries.length} items). ${
-            readSummaries.length > 0 ? readSummaries.join(' ') : 'No edits performed in Plan mode.'
-          } Press Tab to switch to Build mode to write files or run /init.`
-        : `[Build] ${
-            readSummaries.length > 0
-              ? readSummaries.join(' ')
-              : `Inspected ${cwd} (${dirEntries.length} items).`
-          } Reference files with @file, run shell commands with !cmd, or use \`create <file> with <text>\` / \`/init\` to generate tracked file diffs.`;
-
-    const addedTokens = 180 + raw.length * 2;
-    const addedCost = Number(((addedTokens / 1000) * activeModel.ratePer1k).toFixed(5));
-
-    updateActiveSession((s) => ({
-      ...s,
-      updatedAt: nowTime(),
-      tokens: s.tokens + addedTokens,
-      cost: Number((s.cost + addedCost).toFixed(5)),
-      items: [
-        ...s.items,
-        userItem,
-        ...toolItems,
+      newItems.push(
         {
-          id: `asst-${Date.now() + 3}`,
-          kind: 'assistant',
-          text: replyText,
+          id: `tool-wr-${Date.now()}-${idx}`,
+          kind: 'tool',
+          toolName: beforeContent === null ? 'write' : 'edit',
+          toolTarget: relLabel,
+          toolOutput: `${beforeContent === null ? 'Created' : 'Updated'} ${relLabel} (+${diff.additions} / -${diff.deletions})`,
           timestamp: nowTime(),
         },
-      ],
-    }));
+        {
+          id: `diff-wr-${Date.now()}-${idx}`,
+          kind: 'diff',
+          filePath: relLabel,
+          diffLines: diff.lines,
+          additions: diff.additions,
+          deletions: diff.deletions,
+          timestamp: nowTime(),
+        }
+      );
+    }
+
+    if (didMutateMachine && cloned) {
+      onUpdateMachine(cloned);
+    }
+
+    newItems.push({
+      id: `asst-${Date.now()}`,
+      kind: 'assistant',
+      text: result.summary,
+      commands: result.commands.length > 0 ? result.commands : undefined,
+      timestamp: nowTime(),
+    });
+
+    const addedTokens = Math.max(90, Math.ceil((raw.length + outputChars) / 4));
+    const addedCost = Number(((addedTokens / 1000) * activeModel.ratePer1k).toFixed(5));
+
+    updateActiveSession((s) => {
+      const keptMod = s.modifiedFiles.filter((f) => !newModifiedMap.has(f.path));
+      return {
+        ...s,
+        updatedAt: nowTime(),
+        tokens: s.tokens + addedTokens,
+        cost: Number((s.cost + addedCost).toFixed(5)),
+        modifiedFiles: [...Array.from(newModifiedMap.values()), ...keptMod],
+        undoStack: [...s.undoStack, ...newUndoActions],
+        redoStack: newUndoActions.length > 0 ? [] : s.redoStack,
+        items: [...s.items, userItem, ...toolItems, ...newItems],
+      };
+    });
   };
 
   const applySlashCompletion = (cmd: string) => {
@@ -1202,10 +1574,60 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
           {/* Central Timeline */}
           <div ref={timelineRef} className="flex-1 overflow-y-auto px-5 py-4 space-y-3 select-text">
             {activeSession.items.length === 0 ? (
-              <div className="text-xs text-[var(--oc-muted)] py-8 text-center">
-                Timeline cleared. Type a prompt, <span className="text-[var(--oc-blue)]">/init</span>,{' '}
-                <span className="text-[var(--oc-green)]">@file</span>, or{' '}
-                <span className="text-[var(--oc-amber)]">!command</span>.
+              <div className="flex flex-col items-center justify-center min-h-[70%] py-8 px-4">
+                <div className="w-full max-w-2xl space-y-6">
+                  <div className="space-y-3">
+                    <pre
+                      className="text-[10px] sm:text-xs leading-[1.15] font-mono select-none overflow-x-auto"
+                      style={{ color: theme.text }}
+                    >
+                      {OPENCODE_WORDMARK}
+                    </pre>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--oc-muted)]">
+                      <span>{activeModel.id}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{cwd}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">{vfsFiles.length} indexed entries</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{mode === 'build' ? 'Build mode' : 'Plan mode'}</span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {QUICK_START_EXAMPLES.map((ex) => (
+                      <button
+                        key={ex.cmd}
+                        type="button"
+                        onClick={() => executePromptOrCommand(ex.cmd)}
+                        className="text-left rounded-md border border-[var(--oc-border)] bg-[var(--oc-surface)] hover:bg-[var(--oc-elevated)] px-3.5 py-3 transition-colors cursor-pointer space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[var(--oc-text)]">
+                            {ex.label}
+                          </span>
+                          <span
+                            className="text-[11px] font-mono shrink-0"
+                            style={{ color: theme.blue }}
+                          >
+                            {ex.cmd}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[var(--oc-muted)] leading-relaxed">
+                          {ex.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--oc-muted)] pt-1 border-t border-[var(--oc-border)]">
+                    <span><strong className="text-[var(--oc-text)]">Tab</strong> Build / Plan</span>
+                    <span><strong className="text-[var(--oc-text)]">@file</strong> Attach context</span>
+                    <span><strong className="text-[var(--oc-text)]">!cmd</strong> Inline shell</span>
+                    <span><strong className="text-[var(--oc-text)]">Ctrl+P</strong> Command palette</span>
+                    <span><strong className="text-[var(--oc-text)]">/help</strong> All commands</span>
+                  </div>
+                </div>
               </div>
             ) : (
               activeSession.items.map((item) => {
@@ -1321,9 +1743,23 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
                 return (
                   <div
                     key={item.id}
-                    className="px-1 py-1 text-[var(--oc-text)] whitespace-pre-wrap break-words leading-relaxed"
+                    className="px-1 py-1 text-[var(--oc-text)] whitespace-pre-wrap break-words leading-relaxed space-y-2"
                   >
-                    {item.text}
+                    <div>{item.text}</div>
+                    {item.commands && item.commands.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {item.commands.map((cmd) => (
+                          <button
+                            key={cmd}
+                            type="button"
+                            onClick={() => executePromptOrCommand(`!${cmd}`)}
+                            className="px-2.5 py-1 rounded border border-[var(--oc-border)] bg-[var(--oc-surface)] hover:bg-[var(--oc-elevated)] text-xs font-mono text-[var(--oc-blue)] transition-colors cursor-pointer"
+                          >
+                            !{cmd}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })
