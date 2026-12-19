@@ -645,9 +645,91 @@ function sanitizeOpencodeString(val: unknown, maxLen: number): string {
 }
 
 const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
+const SAFE_MODEL_ID_RE = /^[~a-zA-Z0-9._-]+\/[a-zA-Z0-9._:-]+$/;
+
+interface OpenRouterCatalogModel {
+  id: string;
+  name: string;
+  contextLength: number;
+  isFree: boolean;
+}
+
+let cachedModels: { at: number; items: OpenRouterCatalogModel[] } | null = null;
+const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const FALLBACK_CATALOG_MODELS: OpenRouterCatalogModel[] = [
+  { id: 'openrouter/free', name: 'OpenRouter Free Router (auto)', contextLength: 200000, isFree: true },
+  { id: 'z-ai/glm-5.3:free', name: 'Z.ai: GLM 5.3', contextLength: 1048576, isFree: true },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'NVIDIA: Nemotron 3 Ultra', contextLength: 1000000, isFree: true },
+  { id: 'recursive/flint-v1.1:free', name: 'Recursive: Flint 1.1', contextLength: 262144, isFree: true },
+  { id: 'nvidia/nemotron-3.5-lightning:free', name: 'NVIDIA: Nemotron 3.5 Lightning', contextLength: 1000000, isFree: true },
+  { id: 'google/gemma-4-26b-a4b-it:free', name: 'Google: Gemma 4 26B A4B', contextLength: 262144, isFree: true },
+];
+
+async function fetchOpenRouterFreeModels(): Promise<OpenRouterCatalogModel[]> {
+  if (cachedModels && Date.now() - cachedModels.at < MODEL_CACHE_TTL_MS) {
+    return cachedModels.items;
+  }
+  try {
+    const resp = await fetch('https://openrouter.ai/api/v1/models');
+    if (!resp.ok) return FALLBACK_CATALOG_MODELS;
+    const json = (await resp.json()) as {
+      data?: Array<{ id?: string; name?: string; context_length?: number }>;
+    };
+    const raw = Array.isArray(json.data) ? json.data : [];
+    const freeItems: OpenRouterCatalogModel[] = raw
+      .filter(
+        (m): m is { id: string; name?: string; context_length?: number } =>
+          typeof m.id === 'string' && (m.id.endsWith(':free') || m.id === 'openrouter/free')
+      )
+      .filter((m) => !m.id.startsWith('~'))
+      .map((m) => ({
+        id: m.id,
+        name: typeof m.name === 'string' ? m.name.replace(/\s*\(free\)\s*$/i, '').trim() : m.id,
+        contextLength: typeof m.context_length === 'number' && m.context_length > 0 ? m.context_length : 128000,
+        isFree: true,
+      }));
+
+    // Keep openrouter/free pinned first, prioritize high-context coding models
+    const pinnedRouter: OpenRouterCatalogModel = {
+      id: 'openrouter/free',
+      name: 'OpenRouter Free Router (auto)',
+      contextLength: 200000,
+      isFree: true,
+    };
+    const dedup = new Map<string, OpenRouterCatalogModel>();
+    dedup.set(pinnedRouter.id, pinnedRouter);
+    freeItems.sort((a, b) => b.contextLength - a.contextLength);
+    for (const item of freeItems) {
+      if (!dedup.has(item.id)) dedup.set(item.id, item);
+      if (dedup.size >= 24) break;
+    }
+    const items = Array.from(dedup.values());
+    cachedModels = { at: Date.now(), items };
+    return items;
+  } catch {
+    return FALLBACK_CATALOG_MODELS;
+  }
+}
 
 function getOpenRouterModel(): string {
   return process.env.OPENROUTER_MODEL?.trim() || DEFAULT_OPENROUTER_MODEL;
+}
+
+function resolveRequestedModel(rawModel: unknown): string {
+  if (typeof rawModel === 'string') {
+    const trimmed = rawModel.trim();
+    if (
+      trimmed &&
+      trimmed !== 'opencode/big-pickle' &&
+      trimmed !== 'local/workspace-inspector' &&
+      !trimmed.startsWith('opencode/') &&
+      SAFE_MODEL_ID_RE.test(trimmed)
+    ) {
+      return trimmed;
+    }
+  }
+  return getOpenRouterModel();
 }
 
 function getOpenRouterApiKey(): string | null {
@@ -674,7 +756,8 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
   const mode = body.mode === 'plan' ? 'plan' : 'build';
   const cwd = sanitizeOpencodeString(body.cwd, 500) || '/';
   const hostname = sanitizeOpencodeString(body.hostname, 120) || 'relay';
-  const model = getOpenRouterModel();
+  const model = resolveRequestedModel(body.model);
+  const startedAt = Date.now();
 
   const rawEntries = Array.isArray(body.entries) ? body.entries.slice(0, 100) : [];
   const entryLines = rawEntries
@@ -702,7 +785,7 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
     })
     .filter(Boolean);
 
-  const rawHistory = Array.isArray(body.history) ? body.history.slice(-6) : [];
+  const rawHistory = Array.isArray(body.history) ? body.history.slice(-8) : [];
   const historyMessages = rawHistory
     .map((h): { role: 'user' | 'assistant'; content: string } | null => {
       if (!h || typeof h !== 'object') return null;
@@ -714,14 +797,14 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
     .filter((m): m is { role: 'user' | 'assistant'; content: string } => m !== null);
 
   const systemPrompt = [
-    `You are OpenCode, an expert terminal coding agent operating in a workspace directory.`,
+    `You are OpenCode, a senior terminal coding agent operating inside a live workspace.`,
     `Active mode: ${mode.toUpperCase()}.`,
     `Working directory: ${cwd} on host "${hostname}".`,
     `You MUST respond with a single valid JSON object (no markdown fences, no prose outside JSON) matching this exact schema:`,
-    `{"summary":"concise plain-text explanation","actions":[{"type":"write"|"delete"|"mkdir","path":"relative/path","content":"full file text or empty string"}],"commands":["optional short shell command"]}`,
+    `{"summary":"clear, concise Markdown explanation using headings/bullets/inline code where helpful","actions":[{"type":"write"|"delete"|"mkdir","path":"relative/path","content":"full file text or empty string"}],"commands":["optional short shell command"]}`,
     mode === 'build'
-      ? `In BUILD mode, when asked to create, build, implement, refactor, or fix files, emit complete runnable file contents in "actions" using type "write". Return full updated contents when editing existing files. Do not emit placeholders or TODO stubs. Use "delete" only when explicitly asked. For pure questions, keep "actions" empty.`
-      : `In PLAN mode, you are strictly read-only. You MUST return "actions": []. Provide a concrete step-by-step plan grounded in the actual workspace files.`,
+      ? `In BUILD mode, when asked to create, build, implement, refactor, or fix files, emit complete, runnable, polished file contents in "actions" using type "write". Return full updated contents when editing existing files. Never emit placeholders or TODO stubs. Use "delete" only when explicitly asked. For pure questions or explanations, keep "actions" empty and write a thorough, direct Markdown answer in "summary" (including fenced code blocks if useful).`
+      : `In PLAN mode, you are strictly read-only. You MUST return "actions": []. Provide a concrete, well-structured Markdown implementation plan grounded in the actual workspace files.`,
     `Use relative paths inside ${cwd} unless an absolute path inside ${cwd} is explicitly requested.`,
     `Include 0-3 short shell commands in "commands" the user can run next to verify or run the result.`,
   ].join('\n');
@@ -769,6 +852,7 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
     let data = (await upstream.json().catch(() => ({}))) as {
       model?: string;
       choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
       error?: { message?: string };
     };
 
@@ -781,6 +865,7 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
       data = (await upstream.json().catch(() => ({}))) as {
         model?: string;
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         error?: { message?: string };
       };
     }
@@ -791,13 +876,19 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
       return;
     }
 
+    const durationMs = Date.now() - startedAt;
+    const usage = {
+      promptTokens: Number(data?.usage?.prompt_tokens) || 0,
+      completionTokens: Number(data?.usage?.completion_tokens) || 0,
+      totalTokens: Number(data?.usage?.total_tokens) || 0,
+    };
+
     let rawText = data?.choices?.[0]?.message?.content?.trim() || '';
     if (!rawText) {
       res.status(502).json({ error: 'Model returned an empty response.' });
       return;
     }
 
-    // Strip accidental markdown code fences if a routed model adds them
     const fencedMatch = rawText.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
     if (fencedMatch) {
       rawText = fencedMatch[1].trim();
@@ -822,6 +913,8 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
           actions: [],
           commands: [],
           modelUsed: data?.model || model,
+          durationMs,
+          usage,
         });
         return;
       }
@@ -868,6 +961,8 @@ async function handleOpencodeAgentRequest(req: express.Request, res: express.Res
       actions,
       commands,
       modelUsed: data?.model || model,
+      durationMs,
+      usage,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to reach OpenRouter.';
@@ -887,6 +982,15 @@ async function bootstrap() {
     res.json({
       configured: Boolean(getOpenRouterApiKey()),
       model: getOpenRouterModel(),
+      provider: 'openrouter',
+    });
+  });
+
+  app.get('/api/opencode/models', async (_req, res) => {
+    const models = await fetchOpenRouterFreeModels();
+    res.json({
+      defaultModel: getOpenRouterModel(),
+      models,
     });
   });
 
