@@ -89,6 +89,8 @@ export interface ExecutionOutcome {
   shouldSyncDrive?: boolean;
   shouldConnectDrive?: boolean;
   shouldDisconnectDrive?: boolean;
+  shouldSwitchDrive?: boolean;
+  shouldMountLocalDrive?: boolean;
 }
 
 export function getActiveFrame(tab: TerminalTab): SshFrame {
@@ -885,6 +887,8 @@ export function executeShellInput(
       shouldSyncDrive: upperRes.shouldSyncDrive,
       shouldConnectDrive: upperRes.shouldConnectDrive,
       shouldDisconnectDrive: upperRes.shouldDisconnectDrive,
+      shouldSwitchDrive: upperRes.shouldSwitchDrive,
+      shouldMountLocalDrive: upperRes.shouldMountLocalDrive,
     };
   }
 
@@ -899,6 +903,8 @@ export function executeShellInput(
     shouldSyncDrive: res.shouldSyncDrive,
     shouldConnectDrive: res.shouldConnectDrive,
     shouldDisconnectDrive: res.shouldDisconnectDrive,
+    shouldSwitchDrive: res.shouldSwitchDrive,
+    shouldMountLocalDrive: res.shouldMountLocalDrive,
   };
 }
 
@@ -968,6 +974,8 @@ function runShellStatement(
   shouldSyncDrive?: boolean;
   shouldConnectDrive?: boolean;
   shouldDisconnectDrive?: boolean;
+  shouldSwitchDrive?: boolean;
+  shouldMountLocalDrive?: boolean;
 } {
   const strippedComment = rawStatement.trim();
   if (!strippedComment || strippedComment.startsWith('#')) {
@@ -1017,6 +1025,8 @@ function runShellStatement(
   let shouldSyncDrive = false;
   let shouldConnectDrive = false;
   let shouldDisconnectDrive = false;
+  let shouldSwitchDrive = false;
+  let shouldMountLocalDrive = false;
 
   const semiSegments = splitUnquoted(statement, ';');
   for (const seg of semiSegments) {
@@ -1031,6 +1041,8 @@ function runShellStatement(
       if (result.shouldSyncDrive) shouldSyncDrive = true;
       if (result.shouldConnectDrive) shouldConnectDrive = true;
       if (result.shouldDisconnectDrive) shouldDisconnectDrive = true;
+      if (result.shouldSwitchDrive) shouldSwitchDrive = true;
+      if (result.shouldMountLocalDrive) shouldMountLocalDrive = true;
       if (result.shouldResetWorld || result.shouldLogout || result.shouldCloseTab) {
         return {
           tab,
@@ -1040,6 +1052,8 @@ function runShellStatement(
           shouldSyncDrive,
           shouldConnectDrive,
           shouldDisconnectDrive,
+          shouldSwitchDrive,
+          shouldMountLocalDrive,
         };
       }
       if (tab.pendingInteraction || tab.editor) {
@@ -1049,7 +1063,14 @@ function runShellStatement(
     if (tab.pendingInteraction || tab.editor) break;
   }
 
-  return { tab, shouldSyncDrive, shouldConnectDrive, shouldDisconnectDrive };
+  return {
+    tab,
+    shouldSyncDrive,
+    shouldConnectDrive,
+    shouldDisconnectDrive,
+    shouldSwitchDrive,
+    shouldMountLocalDrive,
+  };
 }
 
 function executePipeline(
@@ -1068,6 +1089,8 @@ function executePipeline(
   shouldSyncDrive?: boolean;
   shouldConnectDrive?: boolean;
   shouldDisconnectDrive?: boolean;
+  shouldSwitchDrive?: boolean;
+  shouldMountLocalDrive?: boolean;
   collected: TerminalLine[];
 } {
   const stages = splitUnquoted(pipelineStr, '|').map((s) => s.trim()).filter(Boolean);
@@ -1079,6 +1102,8 @@ function executePipeline(
   let shouldSyncDrive = false;
   let shouldConnectDrive = false;
   let shouldDisconnectDrive = false;
+  let shouldSwitchDrive = false;
+  let shouldMountLocalDrive = false;
 
   for (let i = 0; i < stages.length; i++) {
     const isLast = i === stages.length - 1;
@@ -1248,6 +1273,8 @@ function executePipeline(
     if (outcome.shouldSyncDrive) shouldSyncDrive = true;
     if (outcome.shouldConnectDrive) shouldConnectDrive = true;
     if (outcome.shouldDisconnectDrive) shouldDisconnectDrive = true;
+    if (outcome.shouldSwitchDrive) shouldSwitchDrive = true;
+    if (outcome.shouldMountLocalDrive) shouldMountLocalDrive = true;
 
     if (outcome.shouldResetWorld || outcome.shouldLogout || outcome.shouldCloseTab) {
       return {
@@ -1259,6 +1286,8 @@ function executePipeline(
         shouldSyncDrive,
         shouldConnectDrive,
         shouldDisconnectDrive,
+        shouldSwitchDrive,
+        shouldMountLocalDrive,
         collected: [],
       };
     }
@@ -1278,6 +1307,8 @@ function executePipeline(
         shouldSyncDrive,
         shouldConnectDrive,
         shouldDisconnectDrive,
+        shouldSwitchDrive,
+        shouldMountLocalDrive,
         collected: outcome.output,
       };
     }
@@ -1307,6 +1338,8 @@ function executePipeline(
           shouldSyncDrive,
           shouldConnectDrive,
           shouldDisconnectDrive,
+          shouldSwitchDrive,
+          shouldMountLocalDrive,
           collected: [],
         };
       }
@@ -1330,6 +1363,8 @@ function executePipeline(
     shouldSyncDrive,
     shouldConnectDrive,
     shouldDisconnectDrive,
+    shouldSwitchDrive,
+    shouldMountLocalDrive,
     collected: lastLines,
   };
 }
@@ -1388,6 +1423,8 @@ interface SingleCommandOutcome {
   shouldSyncDrive?: boolean;
   shouldConnectDrive?: boolean;
   shouldDisconnectDrive?: boolean;
+  shouldSwitchDrive?: boolean;
+  shouldMountLocalDrive?: boolean;
 }
 
 function runSingleCommand(
@@ -1535,7 +1572,7 @@ function runSingleCommand(
           `Synced items: ${driveContext.folderCount ?? 0} folders, ${driveContext.fileCount ?? 0} files`,
           'muted'
         ),
-        textLine('Commands: ls ~/drive | ls -al ~/drive | cd ~/drive | drive sync | drive disconnect', 'muted'),
+        textLine('Commands: ls ~/drive | ls -al ~/drive | cd ~/drive | drive sync | drive switch | drive mount | drive disconnect', 'muted'),
       ]);
     }
     if (sub === 'sync' || sub === 'refresh') {
@@ -1543,7 +1580,7 @@ function runSingleCommand(
         return {
           tab,
           output: [
-            textLine('Google Drive is not connected. Use "Sign in with Google" above to connect.', 'warning'),
+            textLine('Google Drive is not connected. Use "Sign in with Google" above or run "drive mount".', 'warning'),
           ],
           success: false,
           shouldConnectDrive: true,
@@ -1551,15 +1588,31 @@ function runSingleCommand(
       }
       return {
         tab,
-        output: [textLine('Syncing Google Drive files to ~/drive...', 'muted')],
+        output: [textLine('Syncing Drive files to ~/drive...', 'muted')],
         success: true,
         shouldSyncDrive: true,
+      };
+    }
+    if (sub === 'mount' || sub === 'import' || sub === 'folder') {
+      return {
+        tab,
+        output: [textLine('Opening folder picker to mount a local or synced Google Drive folder into ~/drive...', 'accent')],
+        success: true,
+        shouldMountLocalDrive: true,
+      };
+    }
+    if (sub === 'switch' || sub === 'account') {
+      return {
+        tab,
+        output: [textLine('Switching Google Drive account — pick an account in the popup...', 'accent')],
+        success: true,
+        shouldSwitchDrive: true,
       };
     }
     if (sub === 'connect' || sub === 'login') {
       return {
         tab,
-        output: [textLine('Use the "Sign in with Google" prompt above to connect your Google Drive.', 'accent')],
+        output: [textLine('Use "Sign in with Google" above (or run "drive mount" for a local Drive folder).', 'accent')],
         success: true,
         shouldConnectDrive: true,
       };
@@ -1567,12 +1620,12 @@ function runSingleCommand(
     if (sub === 'disconnect' || sub === 'logout') {
       return {
         tab,
-        output: [textLine('Disconnecting Google Drive and clearing ~/drive mount...', 'muted')],
+        output: [textLine('Disconnecting Drive and clearing ~/drive mount...', 'muted')],
         success: true,
         shouldDisconnectDrive: true,
       };
     }
-    return fail(`drive: unknown subcommand '${args[0]}'. Try: drive status, drive sync, drive connect, drive disconnect`);
+    return fail(`drive: unknown subcommand '${args[0]}'. Try: drive status, drive connect, drive switch, drive mount, drive sync, drive disconnect`);
   }
 
   if (cmd === 'pwd') return ok([textLine(frame.cwd, 'default')]);

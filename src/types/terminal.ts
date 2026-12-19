@@ -44,6 +44,7 @@ export type DriveConnectionStatus =
 export interface DriveUserSummary {
   email: string;
   displayName: string;
+  source?: 'google' | 'folder';
 }
 
 export interface HostUserAccount {

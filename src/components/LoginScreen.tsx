@@ -9,6 +9,7 @@ interface LoginScreenProps {
   initialHostname?: string;
   onLogin: (username: string, hostname: string) => void;
   onGoogleLogin: (preferredUsername: string, preferredHostname: string) => void;
+  onMountLocalDrive: (files: FileList, preferredUsername: string, preferredHostname: string) => void;
   googleConnecting?: boolean;
   googleError?: string | null;
   onRemoveProfile: (username: string, hostname: string) => void;
@@ -30,6 +31,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   initialHostname,
   onLogin,
   onGoogleLogin,
+  onMountLocalDrive,
   googleConnecting = false,
   googleError = null,
   onRemoveProfile,
@@ -41,6 +43,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [nameInput, setNameInput] = useState(initialUsername);
   const [computerInput, setComputerInput] = useState(defaultComputer);
   const [error, setError] = useState('');
+  const folderInputRef = React.useRef<HTMLInputElement>(null);
 
   const previewUser = nameInput.trim() ? sanitizeUnixName(nameInput, 'user') : 'yourname';
   const previewHost = computerInput.trim()
@@ -176,6 +179,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             onClick={() => onGoogleLogin(nameInput, computerInput)}
             loading={googleConnecting}
             label="Sign in with Google"
+          />
+
+          <button
+            type="button"
+            onClick={() => folderInputRef.current?.click()}
+            className="w-full py-2 px-4 rounded-lg border border-slate-700 hover:border-slate-500 text-xs font-medium text-slate-300 hover:text-slate-100 transition-colors cursor-pointer"
+          >
+            Mount Local / Synced Drive Folder
+          </button>
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+            onChange={(e) => {
+              const files = e.target.files;
+              if (files && files.length > 0) {
+                onMountLocalDrive(files, nameInput, computerInput);
+              }
+              e.target.value = '';
+            }}
           />
         </div>
 

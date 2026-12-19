@@ -31,6 +31,7 @@ import {
   initAuth,
 } from './services/googleAuth';
 import {
+  buildLocalFolderDriveTree,
   DriveUnauthorizedError,
   fetchDriveFileContent,
   syncGoogleDriveTree,
@@ -295,6 +296,7 @@ export default function App() {
   const [driveStats, setDriveStats] = useState<{ fileCount: number; folderCount: number } | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [drivePromptOpen, setDrivePromptOpen] = useState(false);
+  const [driveMountTrigger, setDriveMountTrigger] = useState(0);
 
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
@@ -426,6 +428,7 @@ export default function App() {
       setDriveUser({
         email: user.email || '',
         displayName: user.displayName || user.email || 'Google User',
+        source: 'google',
       });
 
       let targetUsername = profileRef.current?.username || 'user';
@@ -473,6 +476,10 @@ export default function App() {
   };
 
   const handleSyncDrive = async () => {
+    if (driveUser?.source === 'folder') {
+      setDriveMountTrigger((n) => n + 1);
+      return;
+    }
     const token = getAccessToken();
     if (!token) {
       setDriveStatus('expired');
@@ -510,6 +517,77 @@ export default function App() {
     setDriveError(null);
     setDriveStatus('disconnected');
     setDrivePromptOpen(false);
+  };
+
+  const handleSwitchDriveAccount = async () => {
+    await googleSignOut();
+    setMachines((prev) => stripDriveFromMachines(prev));
+    setDriveUser(null);
+    setDriveStats(null);
+    setDriveError(null);
+    await handleConnectDrive(undefined, undefined, false);
+  };
+
+  const handleMountLocalDrive = async (
+    fileList: FileList | File[],
+    preferredUsername?: string,
+    preferredHostname?: string,
+    startSessionIfLoggedOut = false
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    setDriveStatus('syncing');
+    setDriveError(null);
+    try {
+      let targetUsername = profileRef.current?.username || 'user';
+      if (startSessionIfLoggedOut || !profileRef.current?.loggedIn) {
+        const derivedUser = sanitizeUnixName(preferredUsername || '', 'user');
+        const derivedHost = sanitizeUnixName(preferredHostname || '', 'computer');
+        const logged = handleLogin(derivedUser, derivedHost);
+        targetUsername = logged.username;
+      }
+
+      const result = await buildLocalFolderDriveTree(fileList, targetUsername, 'drive');
+      setMachines((prev) => {
+        const cloned = cloneMachineMap(prev);
+        clearDriveChildrenOnMachine(cloned.local);
+        mountDriveTreeOnMachine(cloned.local, result.driveRoot, targetUsername);
+        return cloned;
+      });
+      setDriveUser({
+        email: result.folderLabel,
+        displayName: result.folderLabel,
+        source: 'folder',
+      });
+      setDriveStats({ fileCount: result.fileCount, folderCount: result.folderCount });
+      setDriveStatus('connected');
+      setDrivePromptOpen(false);
+      setTabs((prev) =>
+        prev.map((t, idx) =>
+          idx === 0 || t.id === activeTabId
+            ? {
+                ...t,
+                lines: [
+                  ...t.lines,
+                  textLine(
+                    `Local folder "${result.folderLabel}" mounted at ~/drive (${result.folderCount} folders, ${result.fileCount} files${
+                      result.skippedCount > 0 ? `; ${result.skippedCount} skipped over limit` : ''
+                    }).`,
+                    'success'
+                  ),
+                ],
+              }
+            : t
+        )
+      );
+    } catch (err) {
+      setDriveStatus('error');
+      setDriveError(
+        err instanceof Error ? err.message : 'Unable to mount local folder into ~/drive.'
+      );
+      if (profileRef.current?.loggedIn) {
+        setDrivePromptOpen(true);
+      }
+    }
   };
 
   const handleRemoveSavedProfile = (username: string, hostname: string) => {
@@ -661,6 +739,11 @@ export default function App() {
 
     if (outcome.shouldSyncDrive) {
       void handleSyncDrive();
+    } else if (outcome.shouldSwitchDrive) {
+      void handleSwitchDriveAccount();
+    } else if (outcome.shouldMountLocalDrive) {
+      setDrivePromptOpen(true);
+      setDriveMountTrigger((n) => n + 1);
     } else if (outcome.shouldConnectDrive) {
       setDrivePromptOpen(true);
     } else if (outcome.shouldDisconnectDrive) {
@@ -914,6 +997,7 @@ export default function App() {
         initialHostname={profile?.hostname}
         onLogin={handleLogin}
         onGoogleLogin={(u, h) => void handleConnectDrive(u, h, true)}
+        onMountLocalDrive={(files, u, h) => void handleMountLocalDrive(files, u, h, true)}
         googleConnecting={driveStatus === 'connecting' || driveStatus === 'syncing'}
         googleError={driveError}
         onRemoveProfile={handleRemoveSavedProfile}
@@ -932,7 +1016,10 @@ export default function App() {
         driveStats={driveStats}
         driveError={driveError}
         drivePromptOpen={drivePromptOpen}
+        driveMountTrigger={driveMountTrigger}
         onConnectDrive={() => void handleConnectDrive(undefined, undefined, false)}
+        onSwitchDriveAccount={() => void handleSwitchDriveAccount()}
+        onMountLocalDrive={(files) => void handleMountLocalDrive(files, undefined, undefined, false)}
         onSyncDrive={() => void handleSyncDrive()}
         onDisconnectDrive={() => void handleDisconnectDrive()}
         onDismissDrivePrompt={() => {

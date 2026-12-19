@@ -407,10 +407,31 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [pickerIndex, setPickerIndex] = useState(0);
+  const [liveConfigured, setLiveConfigured] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
 
   const timelineRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const paletteInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/opencode/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { configured?: boolean } | null) => {
+        if (!cancelled && data?.configured) {
+          setLiveConfigured(true);
+        }
+      })
+      .catch(() => {
+        // Stay in local workspace mode if status endpoint is unreachable
+      });
+    return () => {
+      cancelled = true;
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
@@ -1150,57 +1171,136 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
       }
     }
 
-    const cwdNode = resolveNode(machine.root, cwd, true);
-    const dirEntries =
-      cwdNode && cwdNode.type === 'dir' ? Object.keys(cwdNode.children).sort() : [];
+    const commitOpencodeResult = (
+      result: {
+        summary: string;
+        actions: Array<{ type: 'write' | 'delete' | 'mkdir'; path: string; content?: string }>;
+        commands: string[];
+      },
+      targetSessionId: string,
+      baseMachine: HostMachine,
+      modelRate: number,
+      prependItems: TimelineItem[] = []
+    ) => {
+      const newItems: TimelineItem[] = [];
+      const newUndoActions: UndoAction[] = [];
+      const newModifiedMap = new Map<string, ModifiedFileRecord>();
+      let didMutateMachine = false;
+      let outputChars = result.summary.length;
 
-    const result = runLocalOpencodePrompt({
-      raw,
-      mode,
-      cwd,
-      dirEntries,
-      attachedFiles,
-    });
+      const cloned =
+        result.actions.length > 0
+          ? (JSON.parse(JSON.stringify(baseMachine)) as HostMachine)
+          : null;
 
-    const newItems: TimelineItem[] = [];
-    const newUndoActions: UndoAction[] = [];
-    const newModifiedMap = new Map<string, ModifiedFileRecord>();
-    let didMutateMachine = false;
-    let outputChars = result.summary.length;
+      for (let idx = 0; idx < result.actions.length; idx++) {
+        const act = result.actions[idx];
+        if (!cloned || !act.path) continue;
+        const absPath = normalizePath(act.path, cwd, home);
+        const relLabel = absPath.startsWith(cwd + '/')
+          ? absPath.slice(cwd.length + 1)
+          : cwd === '/'
+          ? absPath.slice(1)
+          : absPath;
 
-    const cloned =
-      result.actions.length > 0
-        ? (JSON.parse(JSON.stringify(machine)) as HostMachine)
-        : null;
+        const withinCwd = absPath === cwd || absPath.startsWith(cwd === '/' ? '/' : cwd + '/');
+        if (!withinCwd && !act.path.startsWith('/')) {
+          newItems.push({
+            id: `err-scope-${Date.now()}-${idx}`,
+            kind: 'error',
+            text: `Skipped path outside ${cwd}: ${act.path}`,
+            timestamp: nowTime(),
+          });
+          continue;
+        }
 
-    for (let idx = 0; idx < result.actions.length; idx++) {
-      const act = result.actions[idx];
-      if (!cloned || !act.path) continue;
-      const absPath = normalizePath(act.path, cwd, home);
-      const relLabel = absPath.startsWith(cwd + '/')
-        ? absPath.slice(cwd.length + 1)
-        : cwd === '/'
-        ? absPath.slice(1)
-        : absPath;
+        if (act.type === 'mkdir') {
+          const dirErr = ensureParentDirs(
+            cloned.root,
+            `${absPath.replace(/\/$/, '')}/.keep`,
+            frame.user,
+            group
+          );
+          if (dirErr) {
+            newItems.push({
+              id: `err-dir-${Date.now()}-${idx}`,
+              kind: 'error',
+              text: dirErr,
+              timestamp: nowTime(),
+            });
+            continue;
+          }
+          didMutateMachine = true;
+          newItems.push({
+            id: `tool-mkdir-${Date.now()}-${idx}`,
+            kind: 'tool',
+            toolName: 'mkdir',
+            toolTarget: relLabel,
+            toolOutput: `Created directory ${relLabel}/`,
+            timestamp: nowTime(),
+          });
+          continue;
+        }
 
-      const withinCwd = absPath === cwd || absPath.startsWith(cwd === '/' ? '/' : cwd + '/');
-      if (!withinCwd && !act.path.startsWith('/')) {
-        newItems.push({
-          id: `err-scope-${Date.now()}-${idx}`,
-          kind: 'error',
-          text: `Skipped path outside ${cwd}: ${act.path}`,
-          timestamp: nowTime(),
-        });
-        continue;
-      }
+        const prevNode = resolveNode(cloned.root, absPath, true);
+        const beforeContent = prevNode && prevNode.type === 'file' ? prevNode.content : null;
 
-      if (act.type === 'mkdir') {
-        const dirErr = ensureParentDirs(
-          cloned.root,
-          `${absPath.replace(/\/$/, '')}/.keep`,
-          frame.user,
-          group
-        );
+        if (act.type === 'delete') {
+          if (isDriveNodePath(cloned.root, absPath)) {
+            newItems.push({
+              id: `err-ro-${Date.now()}-${idx}`,
+              kind: 'error',
+              text: `cannot delete '${absPath}': Read-only file system`,
+              timestamp: nowTime(),
+            });
+            continue;
+          }
+          if (beforeContent === null) {
+            newItems.push({
+              id: `err-missing-${Date.now()}-${idx}`,
+              kind: 'error',
+              text: `File not found: ${relLabel}`,
+              timestamp: nowTime(),
+            });
+            continue;
+          }
+          const pInfo = resolveParentDir(cloned.root, absPath);
+          if (pInfo) {
+            delete pInfo.parent.children[pInfo.name];
+            didMutateMachine = true;
+            const diff = computeInlineDiff(beforeContent, null);
+            newUndoActions.push({ absPath, beforeContent, afterContent: null });
+            newModifiedMap.set(relLabel, {
+              path: relLabel,
+              additions: diff.additions,
+              deletions: diff.deletions,
+            });
+            newItems.push(
+              {
+                id: `tool-del-${Date.now()}-${idx}`,
+                kind: 'tool',
+                toolName: 'delete',
+                toolTarget: relLabel,
+                toolOutput: `Deleted ${relLabel} (+${diff.additions} / -${diff.deletions})`,
+                timestamp: nowTime(),
+              },
+              {
+                id: `diff-del-${Date.now()}-${idx}`,
+                kind: 'diff',
+                filePath: relLabel,
+                diffLines: diff.lines,
+                additions: diff.additions,
+                deletions: diff.deletions,
+                timestamp: nowTime(),
+              }
+            );
+          }
+          continue;
+        }
+
+        const nextContent = act.content ?? '';
+        outputChars += nextContent.length;
+        const dirErr = ensureParentDirs(cloned.root, absPath, frame.user, group);
         if (dirErr) {
           newItems.push({
             id: `err-dir-${Date.now()}-${idx}`,
@@ -1210,155 +1310,221 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
           });
           continue;
         }
+
+        const writeErr = writeFileAtPath(cloned, absPath, nextContent, frame.user, group, false, '0644');
+        if (writeErr) {
+          newItems.push({
+            id: `err-wr-${Date.now()}-${idx}`,
+            kind: 'error',
+            text: writeErr,
+            timestamp: nowTime(),
+          });
+          continue;
+        }
+
         didMutateMachine = true;
-        newItems.push({
-          id: `tool-mkdir-${Date.now()}-${idx}`,
-          kind: 'tool',
-          toolName: 'mkdir',
-          toolTarget: relLabel,
-          toolOutput: `Created directory ${relLabel}/`,
-          timestamp: nowTime(),
-        });
-        continue;
-      }
-
-      const prevNode = resolveNode(cloned.root, absPath, true);
-      const beforeContent = prevNode && prevNode.type === 'file' ? prevNode.content : null;
-
-      if (act.type === 'delete') {
-        if (isDriveNodePath(cloned.root, absPath)) {
-          newItems.push({
-            id: `err-ro-${Date.now()}-${idx}`,
-            kind: 'error',
-            text: `cannot delete '${absPath}': Read-only file system`,
-            timestamp: nowTime(),
-          });
-          continue;
-        }
-        if (beforeContent === null) {
-          newItems.push({
-            id: `err-missing-${Date.now()}-${idx}`,
-            kind: 'error',
-            text: `File not found: ${relLabel}`,
-            timestamp: nowTime(),
-          });
-          continue;
-        }
-        const pInfo = resolveParentDir(cloned.root, absPath);
-        if (pInfo) {
-          delete pInfo.parent.children[pInfo.name];
-          didMutateMachine = true;
-          const diff = computeInlineDiff(beforeContent, null);
-          newUndoActions.push({ absPath, beforeContent, afterContent: null });
-          newModifiedMap.set(relLabel, {
-            path: relLabel,
-            additions: diff.additions,
-            deletions: diff.deletions,
-          });
-          newItems.push(
-            {
-              id: `tool-del-${Date.now()}-${idx}`,
-              kind: 'tool',
-              toolName: 'delete',
-              toolTarget: relLabel,
-              toolOutput: `Deleted ${relLabel} (+${diff.additions} / -${diff.deletions})`,
-              timestamp: nowTime(),
-            },
-            {
-              id: `diff-del-${Date.now()}-${idx}`,
-              kind: 'diff',
-              filePath: relLabel,
-              diffLines: diff.lines,
-              additions: diff.additions,
-              deletions: diff.deletions,
-              timestamp: nowTime(),
-            }
-          );
-        }
-        continue;
-      }
-
-      const nextContent = act.content ?? '';
-      outputChars += nextContent.length;
-      const dirErr = ensureParentDirs(cloned.root, absPath, frame.user, group);
-      if (dirErr) {
-        newItems.push({
-          id: `err-dir-${Date.now()}-${idx}`,
-          kind: 'error',
-          text: dirErr,
-          timestamp: nowTime(),
-        });
-        continue;
-      }
-
-      const writeErr = writeFileAtPath(cloned, absPath, nextContent, frame.user, group, false, '0644');
-      if (writeErr) {
-        newItems.push({
-          id: `err-wr-${Date.now()}-${idx}`,
-          kind: 'error',
-          text: writeErr,
-          timestamp: nowTime(),
-        });
-        continue;
-      }
-
-      didMutateMachine = true;
-      const diff = computeInlineDiff(beforeContent, nextContent);
-      newUndoActions.push({ absPath, beforeContent, afterContent: nextContent });
-      newModifiedMap.set(relLabel, {
-        path: relLabel,
-        additions: diff.additions,
-        deletions: diff.deletions,
-      });
-      newItems.push(
-        {
-          id: `tool-wr-${Date.now()}-${idx}`,
-          kind: 'tool',
-          toolName: beforeContent === null ? 'write' : 'edit',
-          toolTarget: relLabel,
-          toolOutput: `${beforeContent === null ? 'Created' : 'Updated'} ${relLabel} (+${diff.additions} / -${diff.deletions})`,
-          timestamp: nowTime(),
-        },
-        {
-          id: `diff-wr-${Date.now()}-${idx}`,
-          kind: 'diff',
-          filePath: relLabel,
-          diffLines: diff.lines,
+        const diff = computeInlineDiff(beforeContent, nextContent);
+        newUndoActions.push({ absPath, beforeContent, afterContent: nextContent });
+        newModifiedMap.set(relLabel, {
+          path: relLabel,
           additions: diff.additions,
           deletions: diff.deletions,
-          timestamp: nowTime(),
-        }
+        });
+        newItems.push(
+          {
+            id: `tool-wr-${Date.now()}-${idx}`,
+            kind: 'tool',
+            toolName: beforeContent === null ? 'write' : 'edit',
+            toolTarget: relLabel,
+            toolOutput: `${beforeContent === null ? 'Created' : 'Updated'} ${relLabel} (+${diff.additions} / -${diff.deletions})`,
+            timestamp: nowTime(),
+          },
+          {
+            id: `diff-wr-${Date.now()}-${idx}`,
+            kind: 'diff',
+            filePath: relLabel,
+            diffLines: diff.lines,
+            additions: diff.additions,
+            deletions: diff.deletions,
+            timestamp: nowTime(),
+          }
+        );
+      }
+
+      if (didMutateMachine && cloned) {
+        onUpdateMachine(cloned);
+      }
+
+      newItems.push({
+        id: `asst-${Date.now()}`,
+        kind: 'assistant',
+        text: result.summary,
+        commands: result.commands.length > 0 ? result.commands : undefined,
+        timestamp: nowTime(),
+      });
+
+      const addedTokens = Math.max(90, Math.ceil((raw.length + outputChars) / 4));
+      const addedCost = Number(((addedTokens / 1000) * modelRate).toFixed(5));
+
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetSessionId) return s;
+          const keptMod = s.modifiedFiles.filter((f) => !newModifiedMap.has(f.path));
+          return {
+            ...s,
+            updatedAt: nowTime(),
+            tokens: s.tokens + addedTokens,
+            cost: Number((s.cost + addedCost).toFixed(5)),
+            modifiedFiles: [...Array.from(newModifiedMap.values()), ...keptMod],
+            undoStack: [...s.undoStack, ...newUndoActions],
+            redoStack: newUndoActions.length > 0 ? [] : s.redoStack,
+            items: [...s.items, ...prependItems, ...newItems],
+          };
+        })
       );
+    };
+
+    const cwdNode = resolveNode(machine.root, cwd, true);
+    const dirEntries =
+      cwdNode && cwdNode.type === 'dir' ? Object.keys(cwdNode.children).sort() : [];
+
+    if (!liveConfigured) {
+      const result = runLocalOpencodePrompt({
+        raw,
+        mode,
+        cwd,
+        dirEntries,
+        attachedFiles,
+      });
+      commitOpencodeResult(result, activeSession.id, machine, activeModel.ratePer1k, [
+        userItem,
+        ...toolItems,
+      ]);
+      return;
     }
 
-    if (didMutateMachine && cloned) {
-      onUpdateMachine(cloned);
+    if (isGenerating) return;
+
+    const targetSessionId = activeSession.id;
+    const baseMachine = machine;
+    const requestMode = mode;
+    const requestRate = activeModel.ratePer1k;
+    const deepEntries = vfsFiles.slice(0, 60).map((rel) => ({
+      path: rel.replace(/\/$/, ''),
+      type: rel.endsWith('/') ? 'dir' : 'file',
+    }));
+    const entryMap = new Map<string, { path: string; type: string }>();
+    for (const name of dirEntries) {
+      const node = cwdNode && cwdNode.type === 'dir' ? cwdNode.children[name] : undefined;
+      entryMap.set(name, { path: name, type: node?.type === 'dir' ? 'dir' : 'file' });
     }
+    for (const e of deepEntries) entryMap.set(e.path, e);
 
-    newItems.push({
-      id: `asst-${Date.now()}`,
-      kind: 'assistant',
-      text: result.summary,
-      commands: result.commands.length > 0 ? result.commands : undefined,
-      timestamp: nowTime(),
-    });
+    const historyForApi = activeSession.items
+      .filter((it) => (it.kind === 'user' || it.kind === 'assistant') && typeof it.text === 'string' && it.text.trim())
+      .slice(-6)
+      .map((it) => ({
+        role: it.kind === 'user' ? 'user' : 'assistant',
+        text: (it.text || '').slice(0, 2000),
+      }));
 
-    const addedTokens = Math.max(90, Math.ceil((raw.length + outputChars) / 4));
-    const addedCost = Number(((addedTokens / 1000) * activeModel.ratePer1k).toFixed(5));
+    updateActiveSession((s) => ({
+      ...s,
+      updatedAt: nowTime(),
+      items: [...s.items, userItem, ...toolItems],
+    }));
 
-    updateActiveSession((s) => {
-      const keptMod = s.modifiedFiles.filter((f) => !newModifiedMap.has(f.path));
-      return {
-        ...s,
-        updatedAt: nowTime(),
-        tokens: s.tokens + addedTokens,
-        cost: Number((s.cost + addedCost).toFixed(5)),
-        modifiedFiles: [...Array.from(newModifiedMap.values()), ...keptMod],
-        undoStack: [...s.undoStack, ...newUndoActions],
-        redoStack: newUndoActions.length > 0 ? [] : s.redoStack,
-        items: [...s.items, userItem, ...toolItems, ...newItems],
-      };
-    });
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setIsGenerating(true);
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/opencode/agent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            prompt: raw,
+            mode: requestMode,
+            cwd,
+            hostname: baseMachine.hostname,
+            entries: Array.from(entryMap.values()).slice(0, 80),
+            files: attachedFiles,
+            history: historyForApi,
+          }),
+        });
+
+        const payload = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          summary?: string;
+          actions?: Array<{ type: 'write' | 'delete' | 'mkdir'; path: string; content?: string }>;
+          commands?: string[];
+        };
+
+        if (!res.ok) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === targetSessionId
+                ? {
+                    ...s,
+                    items: [
+                      ...s.items,
+                      {
+                        id: `err-${Date.now()}`,
+                        kind: 'error',
+                        text: payload.error || `Request failed (${res.status}).`,
+                        timestamp: nowTime(),
+                      },
+                    ],
+                  }
+                : s
+            )
+          );
+          return;
+        }
+
+        commitOpencodeResult(
+          {
+            summary: payload.summary || 'Completed request.',
+            actions: requestMode === 'build' && Array.isArray(payload.actions) ? payload.actions : [],
+            commands: Array.isArray(payload.commands) ? payload.commands : [],
+          },
+          targetSessionId,
+          baseMachine,
+          requestRate
+        );
+      } catch (err: unknown) {
+        const isAbort = (err as { name?: string })?.name === 'AbortError';
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  items: [
+                    ...s.items,
+                    {
+                      id: `${isAbort ? 'abort' : 'err-net'}-${Date.now()}`,
+                      kind: isAbort ? 'assistant' : 'error',
+                      text: isAbort
+                        ? 'Request cancelled.'
+                        : err instanceof Error
+                        ? err.message
+                        : 'Network error calling OpenCode agent.',
+                      timestamp: nowTime(),
+                    },
+                  ],
+                }
+              : s
+          )
+        );
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        setIsGenerating(false);
+      }
+    })();
   };
 
   const applySlashCompletion = (cmd: string) => {
@@ -1764,6 +1930,20 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
                 );
               })
             )}
+            {isGenerating && (
+              <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--oc-border)] bg-[var(--oc-surface)] px-3.5 py-2.5 text-xs">
+                <span className="text-[var(--oc-muted)]">
+                  Working in <span style={{ color: mode === 'build' ? theme.green : theme.amber }}>{mode === 'build' ? 'Build' : 'Plan'}</span> mode...
+                </span>
+                <button
+                  type="button"
+                  onClick={() => abortControllerRef.current?.abort()}
+                  className="px-2 py-0.5 rounded border border-[var(--oc-border)] text-[var(--oc-text)] hover:bg-[var(--oc-elevated)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Bottom Interactive Prompt Box */}
@@ -1866,10 +2046,11 @@ export const OpencodeViewport: React.FC<OpencodeViewportProps> = ({
                   <span className="hidden sm:inline whitespace-nowrap">! bash</span>
                   <button
                     type="submit"
-                    className="px-2.5 py-0.5 rounded font-medium text-xs whitespace-nowrap"
+                    disabled={isGenerating}
+                    className="px-2.5 py-0.5 rounded font-medium text-xs whitespace-nowrap disabled:opacity-50"
                     style={{ backgroundColor: theme.elevated, color: theme.green }}
                   >
-                    Enter
+                    {isGenerating ? 'Running' : 'Enter'}
                   </button>
                 </div>
               </div>

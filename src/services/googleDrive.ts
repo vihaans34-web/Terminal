@@ -449,3 +449,127 @@ export async function fetchDriveFileContent(
     driveSize: rawSize || text.length,
   };
 }
+
+export interface LocalFolderMountResult extends DriveSyncResult {
+  folderLabel: string;
+  skippedCount: number;
+}
+
+const MAX_LOCAL_DRIVE_FILES = 400;
+const MAX_LOCAL_TEXT_BYTES = 1024 * 1024;
+
+export async function buildLocalFolderDriveTree(
+  fileList: FileList | File[],
+  ownerFallback: string,
+  groupFallback = 'drive'
+): Promise<LocalFolderMountResult> {
+  const files = Array.from(fileList);
+  const nowStr = formatDriveMtime(new Date().toISOString());
+  const driveRoot: VfsDirectory = {
+    type: 'dir',
+    name: 'drive',
+    mode: '0555',
+    owner: ownerFallback,
+    group: groupFallback,
+    mtime: nowStr,
+    isDrive: true,
+    driveMimeType: FOLDER_MIME,
+    children: {},
+  };
+
+  let folderCount = 0;
+  let fileCount = 0;
+  let skippedCount = 0;
+  let folderLabel = 'Local Drive';
+
+  if (files.length > 0) {
+    const firstRel = (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+    const topSeg = firstRel.split('/').filter(Boolean)[0];
+    if (topSeg) folderLabel = topSeg;
+  }
+
+  const ensureFolder = (parent: VfsDirectory, segName: string): VfsDirectory => {
+    const clean = sanitizeDriveEntryName(segName);
+    const existing = parent.children[clean];
+    if (existing && existing.type === 'dir') return existing;
+    const nextDir: VfsDirectory = {
+      type: 'dir',
+      name: clean,
+      mode: '0555',
+      owner: ownerFallback,
+      group: groupFallback,
+      mtime: nowStr,
+      isDrive: true,
+      driveMimeType: FOLDER_MIME,
+      children: {},
+    };
+    parent.children[clean] = nextDir;
+    folderCount += 1;
+    return nextDir;
+  };
+
+  const limited = files.slice(0, MAX_LOCAL_DRIVE_FILES);
+  skippedCount = Math.max(0, files.length - limited.length);
+
+  for (const file of limited) {
+    const relRaw = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const parts = relRaw.split('/').filter(Boolean);
+    // Drop the top-level picked folder name so its contents live directly at ~/drive
+    const innerParts = parts.length > 1 ? parts.slice(1) : parts;
+    if (innerParts.length === 0) continue;
+
+    let current = driveRoot;
+    for (let i = 0; i < innerParts.length - 1; i++) {
+      current = ensureFolder(current, innerParts[i]);
+    }
+
+    const desiredName = sanitizeDriveEntryName(innerParts[innerParts.length - 1]);
+    const finalName = uniqueChildName(current.children, desiredName);
+    const mime = file.type || '';
+    const textLike = isTextLikeMime(finalName, mime);
+    let content = '';
+    let isBinary = !textLike;
+
+    if (textLike && file.size <= MAX_LOCAL_TEXT_BYTES) {
+      try {
+        content = await file.text();
+      } catch {
+        content = `[Unable to read file: ${finalName}]\n`;
+        isBinary = true;
+      }
+    } else {
+      content = `[${textLike ? 'Large file' : 'Binary file'}: ${finalName} (${mime || 'application/octet-stream'}, ${file.size} bytes)]\n`;
+      isBinary = true;
+    }
+
+    const mtime = formatDriveMtime(
+      file.lastModified ? new Date(file.lastModified).toISOString() : undefined
+    );
+    const fileNode: VfsFile = {
+      type: 'file',
+      name: finalName,
+      content,
+      mode: isExecutableDriveFile(finalName, mime) ? '0555' : '0444',
+      owner: ownerFallback,
+      group: groupFallback,
+      mtime,
+      isBinary,
+      isDrive: true,
+      driveMimeType: mime || (textLike ? 'text/plain' : 'application/octet-stream'),
+      driveSize: file.size,
+      driveFetched: true,
+    };
+    current.children[finalName] = fileNode;
+    fileCount += 1;
+  }
+
+  return {
+    driveRoot,
+    folderLabel,
+    totalItems: folderCount + fileCount,
+    folderCount,
+    fileCount,
+    skippedCount,
+  };
+}
+

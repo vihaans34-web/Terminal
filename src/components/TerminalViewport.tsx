@@ -21,7 +21,10 @@ interface TerminalViewportProps {
   driveStats: { fileCount: number; folderCount: number } | null;
   driveError: string | null;
   drivePromptOpen: boolean;
+  driveMountTrigger: number;
   onConnectDrive: () => void;
+  onSwitchDriveAccount: () => void;
+  onMountLocalDrive: (files: FileList) => void;
   onSyncDrive: () => void;
   onDisconnectDrive: () => void;
   onDismissDrivePrompt: () => void;
@@ -101,7 +104,10 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   driveStats,
   driveError,
   drivePromptOpen,
+  driveMountTrigger,
   onConnectDrive,
+  onSwitchDriveAccount,
+  onMountLocalDrive,
   onSyncDrive,
   onDisconnectDrive,
   onDismissDrivePrompt,
@@ -157,6 +163,13 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const pagerRef = useRef<HTMLDivElement>(null);
   const pagerSearchRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (driveMountTrigger > 0) {
+      folderInputRef.current?.click();
+    }
+  }, [driveMountTrigger]);
 
   useEffect(() => {
     if (activeTab?.editor) {
@@ -705,20 +718,37 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
             <div className="flex items-center gap-2 text-xs">
               <span className="text-emerald-400 whitespace-nowrap">
                 Drive: {driveUser?.email || 'connected'}
+                {driveUser?.source === 'folder' ? ' (local)' : ''}
                 {driveStats ? ` (${driveStats.folderCount + driveStats.fileCount})` : ''}
               </span>
               <button
                 type="button"
-                onClick={onSyncDrive}
-                title="Refresh Google Drive files in ~/drive"
+                onClick={
+                  driveUser?.source === 'folder'
+                    ? () => folderInputRef.current?.click()
+                    : onSyncDrive
+                }
+                title={
+                  driveUser?.source === 'folder'
+                    ? 'Pick a different folder to mount at ~/drive'
+                    : 'Refresh Google Drive files in ~/drive'
+                }
                 className="text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Sync
+                {driveUser?.source === 'folder' ? 'Replace' : 'Sync'}
+              </button>
+              <button
+                type="button"
+                onClick={onSwitchDriveAccount}
+                title="Connect a different Google Drive account"
+                className="text-slate-400 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Switch
               </button>
               <button
                 type="button"
                 onClick={onDisconnectDrive}
-                title="Disconnect Google Drive"
+                title="Disconnect Drive"
                 className="text-slate-500 hover:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Disconnect
@@ -729,12 +759,36 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
               {driveStatus === 'connecting' ? 'Connecting Drive...' : 'Syncing Drive...'}
             </span>
           ) : (
-            <GoogleSignInButton
-              compact
-              onClick={onConnectDrive}
-              label={driveStatus === 'expired' ? 'Reconnect Google' : 'Sign in with Google'}
-            />
+            <div className="flex items-center gap-2 shrink-0">
+              <GoogleSignInButton
+                compact
+                onClick={onConnectDrive}
+                label={driveStatus === 'expired' ? 'Reconnect Google' : 'Sign in with Google'}
+              />
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                title="Mount a local or synced Google Drive folder into ~/drive"
+                className="px-2 py-1 rounded border border-slate-700/80 text-xs text-slate-300 hover:text-slate-100 hover:border-slate-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Mount Folder
+              </button>
+            </div>
           )}
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+            onChange={(e) => {
+              const files = e.target.files;
+              if (files && files.length > 0) {
+                onMountLocalDrive(files);
+              }
+              e.target.value = '';
+            }}
+          />
           <span className="text-slate-700 select-none" aria-hidden="true">·</span>
           <button
             type="button"
@@ -766,15 +820,15 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
       {(drivePromptOpen || driveError || driveStatus === 'expired') &&
         driveStatus !== 'connected' && (
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#121824] border-b border-slate-800 text-xs shrink-0">
-            <div className="min-w-0 space-y-0.5">
+            <div className="min-w-0 space-y-0.5 flex-1">
               <div className="text-slate-200 font-medium">
                 {driveStatus === 'expired'
                   ? 'Google Drive session expired'
-                  : 'Connect Google Drive to ~/drive'}
+                  : 'Connect your Drive to ~/drive'}
               </div>
               <div className={driveError ? 'text-rose-300' : 'text-slate-400'}>
                 {driveError ||
-                  'Sign in with Google to browse your real Google Drive folders and files with ls, ls -al, cd, and cat.'}
+                  'Sign in with any Google account or mount a synced/local Drive folder to browse files with ls, ls -al, cd, and cat.'}
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -784,6 +838,13 @@ export const TerminalViewport: React.FC<TerminalViewportProps> = ({
                 loading={driveStatus === 'connecting' || driveStatus === 'syncing'}
                 label="Sign in with Google"
               />
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                className="px-2.5 py-1.5 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                Mount Folder
+              </button>
               <button
                 type="button"
                 onClick={onDismissDrivePrompt}

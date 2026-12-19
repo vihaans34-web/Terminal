@@ -633,12 +633,265 @@ function attachSshWebSocketServer(server: http.Server) {
   });
 }
 
+interface OpencodeAgentAction {
+  type: 'write' | 'delete' | 'mkdir';
+  path: string;
+  content: string;
+}
+
+function sanitizeOpencodeString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return val.slice(0, maxLen);
+}
+
+const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
+
+function getOpenRouterModel(): string {
+  return process.env.OPENROUTER_MODEL?.trim() || DEFAULT_OPENROUTER_MODEL;
+}
+
+function getOpenRouterApiKey(): string | null {
+  const key = process.env.OPENROUTER_API_KEY?.trim();
+  return key ? key : null;
+}
+
+async function handleOpencodeAgentRequest(req: express.Request, res: express.Response) {
+  const apiKey = getOpenRouterApiKey();
+  if (!apiKey) {
+    res.status(503).json({
+      error: 'OPENROUTER_API_KEY is not configured on the server. Add it in Settings > Secrets to enable live OpenCode Build and Plan prompts.',
+    });
+    return;
+  }
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const prompt = sanitizeOpencodeString(body.prompt, 8000).trim();
+  if (!prompt) {
+    res.status(400).json({ error: 'Prompt is required.' });
+    return;
+  }
+
+  const mode = body.mode === 'plan' ? 'plan' : 'build';
+  const cwd = sanitizeOpencodeString(body.cwd, 500) || '/';
+  const hostname = sanitizeOpencodeString(body.hostname, 120) || 'relay';
+  const model = getOpenRouterModel();
+
+  const rawEntries = Array.isArray(body.entries) ? body.entries.slice(0, 100) : [];
+  const entryLines = rawEntries
+    .map((entry) => {
+      if (typeof entry === 'string') return `- ${sanitizeOpencodeString(entry, 240)}`;
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const p = sanitizeOpencodeString(rec.path, 240);
+        const t = rec.type === 'dir' ? '/' : '';
+        return p ? `- ${p}${t}` : '';
+      }
+      return '';
+    })
+    .filter(Boolean);
+
+  const rawFiles = Array.isArray(body.files) ? body.files.slice(0, 10) : [];
+  const fileBlocks = rawFiles
+    .map((f) => {
+      if (!f || typeof f !== 'object') return '';
+      const rec = f as Record<string, unknown>;
+      const filePath = sanitizeOpencodeString(rec.path, 240);
+      const content = sanitizeOpencodeString(rec.content, 16000);
+      if (!filePath) return '';
+      return `### File: ${filePath}\n\`\`\`\n${content}\n\`\`\``;
+    })
+    .filter(Boolean);
+
+  const rawHistory = Array.isArray(body.history) ? body.history.slice(-6) : [];
+  const historyMessages = rawHistory
+    .map((h): { role: 'user' | 'assistant'; content: string } | null => {
+      if (!h || typeof h !== 'object') return null;
+      const rec = h as Record<string, unknown>;
+      const role = rec.role === 'assistant' ? 'assistant' : 'user';
+      const text = sanitizeOpencodeString(rec.text, 2000).trim();
+      return text ? { role, content: text } : null;
+    })
+    .filter((m): m is { role: 'user' | 'assistant'; content: string } => m !== null);
+
+  const systemPrompt = [
+    `You are OpenCode, an expert terminal coding agent operating in a workspace directory.`,
+    `Active mode: ${mode.toUpperCase()}.`,
+    `Working directory: ${cwd} on host "${hostname}".`,
+    `You MUST respond with a single valid JSON object (no markdown fences, no prose outside JSON) matching this exact schema:`,
+    `{"summary":"concise plain-text explanation","actions":[{"type":"write"|"delete"|"mkdir","path":"relative/path","content":"full file text or empty string"}],"commands":["optional short shell command"]}`,
+    mode === 'build'
+      ? `In BUILD mode, when asked to create, build, implement, refactor, or fix files, emit complete runnable file contents in "actions" using type "write". Return full updated contents when editing existing files. Do not emit placeholders or TODO stubs. Use "delete" only when explicitly asked. For pure questions, keep "actions" empty.`
+      : `In PLAN mode, you are strictly read-only. You MUST return "actions": []. Provide a concrete step-by-step plan grounded in the actual workspace files.`,
+    `Use relative paths inside ${cwd} unless an absolute path inside ${cwd} is explicitly requested.`,
+    `Include 0-3 short shell commands in "commands" the user can run next to verify or run the result.`,
+  ].join('\n');
+
+  const userContent = [
+    `## Workspace Entries in ${cwd}`,
+    entryLines.length > 0 ? entryLines.join('\n') : '(empty directory)',
+    fileBlocks.length > 0 ? `\n## Attached / Referenced Files\n${fileBlocks.join('\n\n')}` : '',
+    `\n## User Request\n${prompt}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': 'Terminal OpenCode',
+    };
+    const appUrl =
+      process.env.APP_URL?.trim() ||
+      (typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '');
+    if (appUrl && /^https?:\/\//i.test(appUrl)) {
+      headers['HTTP-Referer'] = appUrl;
+    }
+
+    const baseMessages = [
+      { role: 'system', content: systemPrompt },
+      ...historyMessages,
+      { role: 'user', content: userContent },
+    ];
+
+    const callOpenRouter = (includeResponseFormat: boolean) =>
+      fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          ...(includeResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+          messages: baseMessages,
+        }),
+      });
+
+    let upstream = await callOpenRouter(true);
+    let data = (await upstream.json().catch(() => ({}))) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string };
+    };
+
+    if (
+      !upstream.ok &&
+      upstream.status === 400 &&
+      /response_format|json_object|structured/i.test(data?.error?.message || '')
+    ) {
+      upstream = await callOpenRouter(false);
+      data = (await upstream.json().catch(() => ({}))) as {
+        model?: string;
+        choices?: Array<{ message?: { content?: string } }>;
+        error?: { message?: string };
+      };
+    }
+
+    if (!upstream.ok) {
+      const msg = data?.error?.message || `OpenRouter request failed (${upstream.status}).`;
+      res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({ error: msg });
+      return;
+    }
+
+    let rawText = data?.choices?.[0]?.message?.content?.trim() || '';
+    if (!rawText) {
+      res.status(502).json({ error: 'Model returned an empty response.' });
+      return;
+    }
+
+    // Strip accidental markdown code fences if a routed model adds them
+    const fencedMatch = rawText.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    if (fencedMatch) {
+      rawText = fencedMatch[1].trim();
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      const firstBrace = rawText.indexOf('{');
+      const lastBrace = rawText.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        try {
+          parsed = JSON.parse(rawText.slice(firstBrace, lastBrace + 1));
+        } catch {
+          parsed = undefined;
+        }
+      }
+      if (!parsed) {
+        res.json({
+          summary: rawText,
+          actions: [],
+          commands: [],
+          modelUsed: data?.model || model,
+        });
+        return;
+      }
+    }
+
+    const obj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+    const summary =
+      typeof obj.summary === 'string' && obj.summary.trim()
+        ? obj.summary.trim()
+        : 'Completed request.';
+    const rawActions = Array.isArray(obj.actions) ? obj.actions : [];
+    const actions: OpencodeAgentAction[] =
+      mode === 'plan'
+        ? []
+        : rawActions
+            .slice(0, 12)
+            .map((item): OpencodeAgentAction | null => {
+              if (!item || typeof item !== 'object') return null;
+              const rec = item as Record<string, unknown>;
+              const actionType =
+                rec.type === 'delete'
+                  ? 'delete'
+                  : rec.type === 'mkdir'
+                  ? 'mkdir'
+                  : rec.type === 'write'
+                  ? 'write'
+                  : null;
+              const actionPath = typeof rec.path === 'string' ? rec.path.trim() : '';
+              if (!actionType || !actionPath || actionPath.includes('\0')) return null;
+              const content = typeof rec.content === 'string' ? rec.content : '';
+              return { type: actionType, path: actionPath, content };
+            })
+            .filter((a): a is OpencodeAgentAction => a !== null);
+
+    const commands = Array.isArray(obj.commands)
+      ? obj.commands
+          .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c.length <= 200)
+          .map((c) => c.trim())
+          .slice(0, 3)
+      : [];
+
+    res.json({
+      summary,
+      actions,
+      commands,
+      modelUsed: data?.model || model,
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to reach OpenRouter.';
+    res.status(502).json({ error: message });
+  }
+}
+
 async function bootstrap() {
   const app = express();
   app.set('trust proxy', 1);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, sshProxy: true, allowPrivateSsh: ALLOW_PRIVATE_SSH });
+  });
+
+  app.get('/api/opencode/status', (_req, res) => {
+    res.json({
+      configured: Boolean(getOpenRouterApiKey()),
+      model: getOpenRouterModel(),
+    });
+  });
+
+  app.post('/api/opencode/agent', express.json({ limit: '1mb' }), (req, res) => {
+    void handleOpencodeAgentRequest(req, res);
   });
 
   app.get('/install', (_req, res) => {
